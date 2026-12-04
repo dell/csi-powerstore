@@ -928,3 +928,193 @@ func (f *fakeLeaderElector) Run(ctx context.Context) {
 		f.run(ctx)
 	}
 }
+
+// TestCreateEventRecorder verifies that CreateEventRecorder returns a non-nil recorder and
+// broadcaster from a valid fake clientset, and that the broadcaster can be shut down cleanly.
+func TestCreateEventRecorder(t *testing.T) {
+	clientset := fake.NewSimpleClientset()
+	recorder, broadcaster, err := CreateEventRecorder(clientset, "test-component")
+	require.NoError(t, err, "CreateEventRecorder must succeed with a valid clientset")
+	require.NotNil(t, recorder, "recorder must not be nil")
+	require.NotNil(t, broadcaster, "broadcaster must not be nil")
+	// Shutdown must not panic.
+	broadcaster.Shutdown()
+}
+
+// makePVWithZone returns a PersistentVolume whose CSI spec matches the given driver, handle,
+// zone, and systemGlobalID, mirroring what CreateVolume stores in VolumeAttributes (FR-4-B).
+func makePVWithZone(driver, volumeHandle, zone, systemGlobalID string) *corev1.PersistentVolume {
+	attrs := map[string]string{}
+	if zone != "" {
+		attrs["csi.dell.com/zone"] = zone
+	}
+	if systemGlobalID != "" {
+		attrs["csi.dell.com/zoneSystemGlobalID"] = systemGlobalID
+	}
+	return &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-" + volumeHandle},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{
+					Driver:           driver,
+					VolumeHandle:     volumeHandle,
+					VolumeAttributes: attrs,
+				},
+			},
+		},
+	}
+}
+
+// TestGetPVZoneIdentity covers FR-4-B: reading provisioning-time zone identity from the PV.
+func TestGetPVZoneIdentity(t *testing.T) {
+	const driver = "csi-powerstore.dellemc.com"
+	const handle = "vol-001/PS-001"
+	const zone = "us-east-1a"
+	const system = "PS-001"
+
+	t.Run("PV found with zone and system", func(t *testing.T) {
+		Kubeclient = &K8sClient{
+			Clientset: fake.NewSimpleClientset(makePVWithZone(driver, handle, zone, system)),
+		}
+		z, sys, ok := GetPVZoneIdentity(context.Background(), handle, driver)
+		assert.True(t, ok)
+		assert.Equal(t, zone, z)
+		assert.Equal(t, system, sys)
+	})
+
+	t.Run("PV found with zone but no system — returns zone, empty system", func(t *testing.T) {
+		Kubeclient = &K8sClient{
+			Clientset: fake.NewSimpleClientset(makePVWithZone(driver, handle, zone, "")),
+		}
+		z, sys, ok := GetPVZoneIdentity(context.Background(), handle, driver)
+		assert.True(t, ok)
+		assert.Equal(t, zone, z)
+		assert.Equal(t, "", sys)
+	})
+
+	t.Run("PV found but no zone attribute — returns not found", func(t *testing.T) {
+		Kubeclient = &K8sClient{
+			Clientset: fake.NewSimpleClientset(makePVWithZone(driver, handle, "", "")),
+		}
+		_, _, ok := GetPVZoneIdentity(context.Background(), handle, driver)
+		assert.False(t, ok)
+	})
+
+	t.Run("PV not found — returns not found", func(t *testing.T) {
+		Kubeclient = &K8sClient{
+			Clientset: fake.NewSimpleClientset(),
+		}
+		_, _, ok := GetPVZoneIdentity(context.Background(), "nonexistent/PS-999", driver)
+		assert.False(t, ok)
+	})
+
+	t.Run("PV belongs to a different driver — not matched", func(t *testing.T) {
+		Kubeclient = &K8sClient{
+			Clientset: fake.NewSimpleClientset(makePVWithZone("other-driver", handle, zone, system)),
+		}
+		_, _, ok := GetPVZoneIdentity(context.Background(), handle, driver)
+		assert.False(t, ok)
+	})
+
+	t.Run("Kubeclient nil — returns not found without panic", func(t *testing.T) {
+		Kubeclient = nil
+		_, _, ok := GetPVZoneIdentity(context.Background(), handle, driver)
+		assert.False(t, ok)
+	})
+
+	t.Run("Kubeclient Clientset nil — returns not found without panic", func(t *testing.T) {
+		Kubeclient = &K8sClient{}
+		_, _, ok := GetPVZoneIdentity(context.Background(), handle, driver)
+		assert.False(t, ok)
+	})
+
+	t.Run("PV has no CSI spec — skipped", func(t *testing.T) {
+		noCsiPV := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-no-csi"},
+			Spec:       corev1.PersistentVolumeSpec{},
+		}
+		Kubeclient = &K8sClient{
+			Clientset: fake.NewSimpleClientset(noCsiPV),
+		}
+		_, _, ok := GetPVZoneIdentity(context.Background(), handle, driver)
+		assert.False(t, ok)
+	})
+
+	// pagedClient returns a fake clientset whose PV list reactor serves one PV per page via
+	// Continue tokens and records the ListOptions of every call.
+	pagedClient := func(pvs []*corev1.PersistentVolume, calls *[]metav1.ListOptions) *fake.Clientset {
+		cs := fake.NewSimpleClientset()
+		cs.PrependReactor("list", "persistentvolumes", func(action ktesting.Action) (bool, runtime.Object, error) {
+			opts := action.(ktesting.ListActionImpl).ListOptions
+			*calls = append(*calls, opts)
+			idx := 0
+			if opts.Continue != "" {
+				idx = int(opts.Continue[0] - '0')
+			}
+			list := &corev1.PersistentVolumeList{Items: []corev1.PersistentVolume{*pvs[idx]}}
+			if idx+1 < len(pvs) {
+				list.Continue = string(rune('0' + idx + 1))
+			}
+			return true, list, nil
+		})
+		return cs
+	}
+
+	t.Run("PV on a later page is found and every list call is paginated", func(t *testing.T) {
+		var calls []metav1.ListOptions
+		Kubeclient = &K8sClient{Clientset: pagedClient([]*corev1.PersistentVolume{
+			makePVWithZone(driver, "other-1/PS-001", zone, system),
+			makePVWithZone(driver, "other-2/PS-001", zone, system),
+			makePVWithZone(driver, handle, zone, system),
+		}, &calls)}
+		z, sys, ok := GetPVZoneIdentity(context.Background(), handle, driver)
+		assert.True(t, ok)
+		assert.Equal(t, zone, z)
+		assert.Equal(t, system, sys)
+		require.Len(t, calls, 3)
+		for _, c := range calls {
+			assert.Equal(t, int64(pvLookupPageSize), c.Limit)
+		}
+	})
+
+	t.Run("PV found on first page stops paging early", func(t *testing.T) {
+		var calls []metav1.ListOptions
+		Kubeclient = &K8sClient{Clientset: pagedClient([]*corev1.PersistentVolume{
+			makePVWithZone(driver, handle, zone, system),
+			makePVWithZone(driver, "other-1/PS-001", zone, system),
+		}, &calls)}
+		_, _, ok := GetPVZoneIdentity(context.Background(), handle, driver)
+		assert.True(t, ok)
+		assert.Len(t, calls, 1)
+	})
+
+	t.Run("PV not found walks all pages", func(t *testing.T) {
+		var calls []metav1.ListOptions
+		Kubeclient = &K8sClient{Clientset: pagedClient([]*corev1.PersistentVolume{
+			makePVWithZone(driver, "other-1/PS-001", zone, system),
+			makePVWithZone(driver, "other-2/PS-001", zone, system),
+		}, &calls)}
+		_, _, ok := GetPVZoneIdentity(context.Background(), handle, driver)
+		assert.False(t, ok)
+		assert.Len(t, calls, 2)
+	})
+
+	t.Run("List error on a later page — returns not found", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		n := 0
+		cs.PrependReactor("list", "persistentvolumes", func(ktesting.Action) (bool, runtime.Object, error) {
+			n++
+			if n == 1 {
+				return true, &corev1.PersistentVolumeList{
+					Items:    []corev1.PersistentVolume{*makePVWithZone(driver, "other-1/PS-001", zone, system)},
+					ListMeta: metav1.ListMeta{Continue: "next"},
+				}, nil
+			}
+			return true, nil, errors.New("boom")
+		})
+		Kubeclient = &K8sClient{Clientset: cs}
+		_, _, ok := GetPVZoneIdentity(context.Background(), handle, driver)
+		assert.False(t, ok)
+		assert.Equal(t, 2, n)
+	})
+}

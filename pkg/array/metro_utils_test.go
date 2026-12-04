@@ -31,6 +31,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/mock"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1652,4 +1653,104 @@ func (f *failingClient) Update(ctx context.Context, obj client.Object, opts ...c
 	}
 
 	return fmt.Errorf("simulated create failure")
+}
+
+func TestIsDeferredReplay(t *testing.T) {
+	if IsDeferredReplay(context.Background()) {
+		t.Error("plain context must not be a deferred replay")
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(DeferredMetadataKey, "true"))
+	if !IsDeferredReplay(ctx) {
+		t.Error("context carrying the csm-dr metadata must be a deferred replay")
+	}
+}
+
+func TestCancelPendingJournalEntries(t *testing.T) {
+	defaultGetClientFunc := GetDRClientFunc
+	defer func() { GetDRClientFunc = defaultGetClientFunc }()
+
+	volumeUUID := uuid.NewString()
+	journal := &drv1.VolumeJournal{
+		ObjectMeta: metav1.ObjectMeta{Name: "journal-vol"},
+		Spec: drv1.VolumeJournalSpec{
+			VolumeUUID: volumeUUID,
+			JournalEntries: []drv1.JournalEntry{
+				{Operation: "NodeStageVolume", Host: "node1", Status: journalStatusPending},
+				{Operation: "NodeStageVolume", Host: "node2", Status: journalStatusPending},
+				{Operation: "ControllerPublishVolume", Host: "node1", Status: journalStatusPending},
+			},
+		},
+	}
+	other := &drv1.VolumeJournal{
+		ObjectMeta: metav1.ObjectMeta{Name: "journal-other"},
+		Spec: drv1.VolumeJournalSpec{
+			VolumeUUID:     uuid.NewString(),
+			JournalEntries: []drv1.JournalEntry{{Operation: "NodeStageVolume", Host: "node1", Status: journalStatusPending}},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(setupDrScheme()).WithObjects(journal, other).Build()
+	GetDRClientFunc = func(_ context.Context) (client.Client, error) { return c, nil }
+
+	if err := CancelPendingJournalEntries(context.Background(), volumeUUID, "node1", "NodeStageVolume"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got, gotOther drv1.VolumeJournal
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "journal-vol"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "journal-other"}, &gotOther); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{journalStatusReconciled, journalStatusPending, journalStatusPending}
+	for i, e := range got.Spec.JournalEntries {
+		if e.Status != want[i] {
+			t.Errorf("entry %d status = %s, want %s", i, e.Status, want[i])
+		}
+	}
+	if gotOther.Spec.JournalEntries[0].Status != journalStatusPending {
+		t.Error("journal of another volume must not be touched")
+	}
+
+	GetDRClientFunc = func(_ context.Context) (client.Client, error) { return nil, errors.New("no client") }
+	if err := CancelPendingJournalEntries(context.Background(), volumeUUID, "node1", "NodeStageVolume"); err == nil {
+		t.Error("expected error when DR client is unavailable")
+	}
+}
+
+func TestCreateOrUpdateJournalEntryAfterCancel(t *testing.T) {
+	defaultGetClientFunc := GetDRClientFunc
+	defer func() { GetDRClientFunc = defaultGetClientFunc }()
+
+	journal := &drv1.VolumeJournal{
+		ObjectMeta: metav1.ObjectMeta{Name: "journal-vol"},
+		Spec: drv1.VolumeJournalSpec{
+			JournalEntries: []drv1.JournalEntry{
+				{Operation: "NodeStageVolume", Host: "node1", Status: journalStatusReconciled},
+				{Operation: "NodeStageVolume", Host: "node2", Status: journalStatusPending},
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(setupDrScheme()).WithObjects(journal).Build()
+	GetDRClientFunc = func(_ context.Context) (client.Client, error) { return c, nil }
+
+	for _, node := range []string{"node1", "node3"} {
+		if err := CreateOrUpdateJournalEntry(context.Background(), "vol", VolumeHandle{LocalUUID: "id"}, "arr", node, "NodeStageVolume", []byte("r")); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+
+	var got drv1.VolumeJournal
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "journal-vol"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	pending := map[string]bool{}
+	for _, e := range got.Spec.JournalEntries {
+		if e.Status == journalStatusPending {
+			pending[e.Host] = true
+		}
+	}
+	if len(got.Spec.JournalEntries) != 4 || !pending["node1"] || !pending["node2"] || !pending["node3"] {
+		t.Errorf("expected pending entries for node1, node2 and node3 (4 entries total), got %+v", got.Spec.JournalEntries)
+	}
 }

@@ -80,6 +80,9 @@ type UtilInterface interface {
 	GetDiskFormat(ctx context.Context, disk string) (string, error)
 	Format(ctx context.Context, source, target, fsType string, options ...string) error
 	FormatAndMount(ctx context.Context, source, target, fsType string, options ...string) error
+	FormatWithResult(ctx context.Context, source, target, fsType string, options ...string) (*gofsutil.XFSFormatResult, error)
+	GetXFSFormatVersion(ctx context.Context, device string) (string, error)
+	DetectNodeXFSCapability(ctx context.Context) (*gofsutil.XFSCapability, error)
 	Mount(ctx context.Context, source, target, fsType string, options ...string) error
 	BindMount(ctx context.Context, source, target string, options ...string) error
 	Unmount(ctx context.Context, target string) error

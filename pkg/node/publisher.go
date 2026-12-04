@@ -20,10 +20,12 @@ package node
 
 import (
 	"context"
+	"strings"
 
 	"github.com/dell/csi-powerstore/v2/pkg/identifiers"
 	"github.com/dell/csi-powerstore/v2/pkg/identifiers/fs"
 	log "github.com/dell/csmlog"
+	"github.com/dell/gofsutil"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -32,7 +34,7 @@ import (
 // VolumePublisher allows to node publish a volume
 type VolumePublisher interface {
 	Publish(ctx context.Context, logFields log.Fields, fs fs.Interface,
-		vc *csi.VolumeCapability, isRO bool, targetPath string, stagingPath string) (*csi.NodePublishVolumeResponse, error)
+		vc *csi.VolumeCapability, isRO bool, targetPath string, stagingPath string, xfsFormatVersion string) (*csi.NodePublishVolumeResponse, error)
 }
 
 // SCSIPublisher implementation of NodeVolumePublisher for SCSI based (FC, iSCSI) volumes
@@ -42,7 +44,7 @@ type SCSIPublisher struct {
 }
 
 // Publish publishes volume as either raw block or mount by mounting it to the target path
-func (sp *SCSIPublisher) Publish(ctx context.Context, logFields log.Fields, fs fs.Interface, vc *csi.VolumeCapability, isRO bool, targetPath string, stagingPath string) (*csi.NodePublishVolumeResponse, error) {
+func (sp *SCSIPublisher) Publish(ctx context.Context, logFields log.Fields, fs fs.Interface, vc *csi.VolumeCapability, isRO bool, targetPath string, stagingPath string, xfsFormatVersion string) (*csi.NodePublishVolumeResponse, error) {
 	published, err := isAlreadyPublished(ctx, targetPath, getRWModeString(isRO), fs)
 	if err != nil {
 		return nil, err
@@ -55,7 +57,7 @@ func (sp *SCSIPublisher) Publish(ctx context.Context, logFields log.Fields, fs f
 	if sp.isBlock {
 		return sp.publishBlock(ctx, logFields, fs, vc, isRO, targetPath, stagingPath)
 	}
-	return sp.publishMount(ctx, logFields, fs, vc, isRO, targetPath, stagingPath)
+	return sp.publishMount(ctx, logFields, fs, vc, isRO, targetPath, stagingPath, xfsFormatVersion)
 }
 
 func (sp *SCSIPublisher) publishBlock(ctx context.Context, logFields log.Fields, fs fs.Interface, _ *csi.VolumeCapability, isRO bool, targetPath string, stagingPath string) (*csi.NodePublishVolumeResponse, error) {
@@ -80,7 +82,7 @@ func (sp *SCSIPublisher) publishBlock(ctx context.Context, logFields log.Fields,
 	return &csi.NodePublishVolumeResponse{}, nil
 }
 
-func (sp *SCSIPublisher) publishMount(ctx context.Context, logFields log.Fields, fs fs.Interface, vc *csi.VolumeCapability, isRO bool, targetPath string, stagingPath string) (*csi.NodePublishVolumeResponse, error) {
+func (sp *SCSIPublisher) publishMount(ctx context.Context, logFields log.Fields, fs fs.Interface, vc *csi.VolumeCapability, isRO bool, targetPath string, stagingPath string, xfsFormatVersion string) (*csi.NodePublishVolumeResponse, error) {
 	if vc.GetAccessMode().GetMode() == csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER {
 		log.WithFields(logFields).WithContext(ctx).WithOperation("NodePublishVolume").Infof("Mount volume with the AccessMode ReadWriteMany")
 	}
@@ -94,13 +96,13 @@ func (sp *SCSIPublisher) publishMount(ctx context.Context, logFields log.Fields,
 	mountCap := vc.GetMount()
 	mountFsType := mountCap.GetFsType()
 	mntFlags := identifiers.GetMountFlags(vc)
+	// Add nouuid for XFS to prevent UUID conflicts when mounting
+	// cloned volumes or snapshots with identical filesystem UUIDs
 	if mountFsType == "xfs" {
 		mntFlags = append(mntFlags, "nouuid")
 	}
 	targetFS := mountCap.GetFsType()
-	if targetFS == "xfs" {
-		opts = []string{"-m", "crc=0,finobt=0"}
-	}
+
 	if err := fs.MkdirAll(targetPath, 0o750); err != nil {
 		return nil, status.Errorf(codes.Internal,
 			"can't create target dir with Mkdirall %s: %s", targetPath, err.Error())
@@ -120,6 +122,9 @@ func (sp *SCSIPublisher) publishMount(ctx context.Context, logFields log.Fields,
 			curFS, targetFS)
 	}
 
+	xfsVolumeContext := xfsContextFromFSCheck(sp.fsckRunner)
+	eventRecorder, volumeID := xfsMetadataFromFSCheck(sp.fsckRunner)
+
 	if curFS == "" {
 		log.WithFields(logFields).WithContext(ctx).WithOperation("NodePublishVolume").Infof("no filesystem found on staged disk : %s", stagingPath)
 		if isRO {
@@ -127,24 +132,51 @@ func (sp *SCSIPublisher) publishMount(ctx context.Context, logFields log.Fields,
 				"RO mount required but no fs detected on staged volume %s", stagingPath)
 		}
 
-		if err := format(ctx, stagingPath, targetFS, fs, opts...); err != nil {
-			return nil, status.Errorf(codes.Internal,
-				"can't format staged device %s: %s", stagingPath, err.Error())
+		formatCtx := context.WithValue(ctx, gofsutil.ContextKey(gofsutil.NoDiscard), gofsutil.NoDiscard)
+		if strings.EqualFold(targetFS, "xfs") {
+			opts = append(opts, xfsFormatOption(xfsFormatVersion)...)
+		}
+		result, err := fs.GetUtil().FormatWithResult(formatCtx, stagingPath, targetPath, targetFS, opts...)
+		if err != nil {
+			return nil, mapAndEmitPowerStoreXFSFormatError(
+				ctx,
+				eventRecorder,
+				xfsVolumeContext,
+				volumeID,
+				targetFS,
+				err,
+			)
+		}
+		if result != nil && result.Warning != nil {
+			emitPowerStoreXFSWarning(
+				ctx,
+				eventRecorder,
+				xfsVolumeContext,
+				"XFSv4Deprecated",
+				"XFS V4 deprecation: volume "+volumeID+
+					" was created in V4 format (xfsFormatVersion:v4); V4 is deprecated; remove the setting to use V5",
+			)
 		}
 		log.WithFields(logFields).WithContext(ctx).WithOperation("NodePublishVolume").Infof("staged disk %s successfully formatted to %s", stagingPath, targetFS)
 	}
 
-	// Add additional context to the fsckRunner
-	sp.fsckRunner.fsType = curFS
-	sp.fsckRunner.fsDevice = stagingPath
-	// Make fsckRunner log with fields
-	sp.fsckRunner.SetLogFields(logFields)
-	// Allow fsckRunner to source the PV name from the target path, if not already set
-	sp.fsckRunner.ResolvePVNameFromTargetPath(targetPath)
-	// FS check and repair before mounting the file system.
-	err = sp.fsckRunner.CheckFileSystem(ctx, vc.GetAccessMode().GetMode(), fs)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to check file system for errors: %v", err)
+	if sp.fsckRunner != nil {
+		// Add additional context to the fsckRunner.
+		sp.fsckRunner.fsType = curFS
+		sp.fsckRunner.fsDevice = stagingPath
+		// Make fsckRunner log with fields.
+		sp.fsckRunner.SetLogFields(logFields)
+		// Allow fsckRunner to source the PV name from the target path, if not already set.
+		sp.fsckRunner.ResolvePVNameFromTargetPath(targetPath)
+		// FS check and repair before mounting the file system.
+		err = sp.fsckRunner.CheckFileSystem(ctx, vc.GetAccessMode().GetMode(), fs)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "Failed to check file system for errors: %v", err)
+		}
+	} else {
+		log.WithFields(logFields).WithContext(ctx).WithOperation("NodePublishVolume").Warn(
+			"filesystem check runner unavailable; skipping filesystem check",
+		)
 	}
 
 	if isRO {
@@ -165,7 +197,7 @@ type NFSPublisher struct{}
 
 // Publish publishes nfs volume by mounting it to the target path
 func (np *NFSPublisher) Publish(ctx context.Context, logFields log.Fields, fs fs.Interface,
-	vc *csi.VolumeCapability, isRO bool, targetPath string, stagingPath string,
+	vc *csi.VolumeCapability, isRO bool, targetPath string, stagingPath string, _ string,
 ) (*csi.NodePublishVolumeResponse, error) {
 	published, err := isAlreadyPublished(ctx, targetPath, getRWModeString(isRO), fs)
 	if err != nil {

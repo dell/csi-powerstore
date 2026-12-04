@@ -21,6 +21,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -33,6 +34,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dell/gonvme"
@@ -51,6 +53,7 @@ import (
 	"github.com/dell/goiscsi"
 	"github.com/dell/gopowerstore"
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -66,6 +69,7 @@ var (
 	createOrUpdateJournalEntryFunc = array.CreateOrUpdateJournalEntry
 	isNodeConnectedToArrayFunc     = isNodeConnectedToArray
 	checkMetroStateFunc            = array.CheckMetroState
+	cancelJournalEntriesFunc       = array.CancelPendingJournalEntries
 )
 
 // Opts defines service configuration options.
@@ -73,6 +77,7 @@ type Opts struct {
 	NodeIDFilePath        string
 	NodeNamePrefix        string
 	NodeChrootPath        string
+	NVMeCLIPath           string // optional nvme-cli binary path, see identifiers.EnvNVMeCLIPath
 	MaxVolumesPerNode     int64
 	FCPortsFilterFilePath string
 	KubeNodeName          string
@@ -83,6 +88,7 @@ type Opts struct {
 	EnableCHAP            bool
 	FsCheckEnabled        bool
 	FsCheckMode           string
+	ZoneTopologyKey       string
 }
 
 type nvmeTCPContextDiscoverer interface {
@@ -107,6 +113,8 @@ type Service struct {
 
 	useFC                  map[string]bool
 	useNVME                map[string]bool
+	protocolMu             sync.RWMutex // guards useFC and useNVME during hot-reload
+	targetsMu              sync.RWMutex // guards nvmeTargets and iscsiTargets during hot-reload
 	useNFS                 bool
 	nfsAutoSelect          bool
 	initialized            bool
@@ -119,11 +127,33 @@ type Service struct {
 
 	// eventRecorder emits Kubernetes events for NFS auto-select decisions on PVCs
 	eventRecorder record.EventRecorder
+
+	// nvmeCLIEventMu protects the NVMeCLIBinaryNotFound recorder and emitted state.
+	nvmeCLIEventMu       sync.Mutex
+	nvmeCLIEventEmitted  bool
+	nvmeCLIEventRecorder record.EventRecorder
+
+	// probesMu guards probeCtx and probes, the running node-to-array connectivity probes.
+	probesMu sync.Mutex
+	probeCtx context.Context
+	probes   map[string]*connectivityProbe
+
+	// getInitiatorsFunc, when set, replaces getInitiators (used by tests).
+	getInitiatorsFunc func() ([]string, []string, []string, error)
+
+	// probeRunner, when set, replaces the real connectivity probe loop (used by tests).
+	probeRunner func(ctx context.Context, arr *array.PowerStoreArray)
 }
 
 const (
 	maxPowerstoreVolumesPerNodeLabel = "max-powerstore-volumes-per-node"
 )
+
+// Shutdown stops the node event broadcaster goroutines started by Init. Safe to call multiple
+// times. Should be called on SIGTERM/SIGINT to ensure the broadcaster goroutine exits cleanly.
+func (s *Service) Shutdown() {
+	ShutdownNodeEventBroadcaster()
+}
 
 // Init initializes node service by parsing environmental variables, connecting it as a host.
 // Will init ISCSIConnector, FcConnector and ControllerService if they are nil.
@@ -145,6 +175,7 @@ func (s *Service) Init() error {
 	}).Info("Kubernetes client created successfully")
 
 	s.initConnectors()
+	s.reportNVMeCLIResolution(ctx)
 
 	err = s.updateNodeID()
 	if err != nil {
@@ -170,15 +201,15 @@ func (s *Service) Init() error {
 		"auto_select_enabled": s.nfsAutoSelect,
 	}).Info("NFS auto-select feature toggle state")
 
-	// Initialize shared event recorder for NFS auto-select events (reuses fscheck singleton pattern)
-	if s.nfsAutoSelect {
-		s.eventRecorder = initFsCheckEventRecorder(s.opts.KubeConfigPath)
-		if s.eventRecorder == nil {
-			log.WithContext(ctx).WithFields(log.Fields{
-				log.FieldComponent: "node",
-				log.FieldOperation: "Init",
-			}).Warn("NFS auto-select: event recorder not available, K8s events will not be emitted")
-		}
+	// Initialize shared event recorder unconditionally so both NFS auto-select events and
+	// CG-5 config-reload Warning events (FR-1-B) can be emitted regardless of feature state.
+	// The singleton pattern in initFsCheckEventRecorder ensures only one broadcaster is created.
+	s.eventRecorder = initFsCheckEventRecorder(s.opts.KubeConfigPath)
+	if s.eventRecorder == nil {
+		log.WithContext(ctx).WithFields(log.Fields{
+			log.FieldComponent: "node",
+			log.FieldOperation: "Init",
+		}).Warn("node: event recorder not available; K8s events (NFS auto-select, reload warnings) will not be emitted")
 	}
 
 	if isPodmonEnabled, ok := csictx.LookupEnv(ctx, identifiers.EnvPodmonEnabled); ok {
@@ -190,6 +221,12 @@ func (s *Service) Init() error {
 		identifiers.PodmonAPIToken = strings.TrimSpace(podmonAPIToken)
 	} else if s.isPodmonEnabled {
 		log.WithContext(ctx).Warnf("%s is not set; podmon API endpoints will not require authentication", identifiers.EnvPodmonAPIToken)
+	}
+
+	// Initialize protocol-independent settings before any protocol-specific early return
+	// so that NFS-only nodes receive the same configuration as block-protocol nodes.
+	if isHealthMonitorEnabled, ok := csictx.LookupEnv(ctx, identifiers.EnvIsHealthMonitorEnabled); ok {
+		s.isHealthMonitorEnabled, _ = strconv.ParseBool(isHealthMonitorEnabled)
 	}
 
 	log.WithContext(ctx).WithFields(log.Fields{
@@ -339,10 +376,6 @@ func (s *Service) Init() error {
 		}
 	}
 
-	if isHealthMonitorEnabled, ok := csictx.LookupEnv(ctx, identifiers.EnvIsHealthMonitorEnabled); ok {
-		s.isHealthMonitorEnabled, _ = strconv.ParseBool(isHealthMonitorEnabled)
-	}
-
 	initSpaceReclamation(ctx, s, k8sutils.Kubeclient.Clientset)
 
 	log.WithContext(ctx).WithFields(log.Fields{
@@ -351,6 +384,350 @@ func (s *Service) Init() error {
 	}).Info("node service initialization completed")
 	go s.startAPIService(ctx)
 	return nil
+}
+
+// UpdateArrays overrides the embedded Locker.UpdateArrays to handle newly added arrays
+// at hot-reload time.  For each array that is new since the last reload it sets
+// protocol flags (useNVME, useFC) under protocolMu.Lock() and then registers the node
+// as a host on that array's PowerStore system after releasing the lock.
+//
+// This is called by main.go on every hot-reload (and once at startup before Init).
+// The startup case is detected by s.useNVME == nil (Init has not run yet) and is
+// passed through unchanged to Locker.UpdateArrays so Init handles it normally.
+func (s *Service) UpdateArrays(configPath string, f fs.Interface, metricsRegistry ...prometheus.Registerer) error {
+	// If Init has not run yet (startup path), delegate straight to the embedded
+	// Locker — Init will initialize protocol flags for all arrays after this returns.
+	if s.useNVME == nil {
+		return s.Locker.UpdateArrays(configPath, f, metricsRegistry...)
+	}
+
+	// Capture the array set before the reload so we can diff it afterwards.
+	before := make(map[string]struct{}, len(s.Arrays()))
+	for id := range s.Arrays() {
+		before[id] = struct{}{}
+	}
+
+	if err := s.Locker.UpdateArrays(configPath, f, metricsRegistry...); err != nil {
+		return err
+	}
+
+	// Find arrays that are new after the reload.
+	ctx := context.Background()
+	var newArrays []*array.PowerStoreArray
+	for id, arr := range s.Arrays() {
+		if _, existed := before[id]; !existed {
+			newArrays = append(newArrays, arr)
+			log.WithContext(ctx).WithFields(log.Fields{
+				log.FieldComponent: "node",
+				log.FieldOperation: "UpdateArrays",
+				log.FieldArrayID:   id,
+			}).Info("new array detected on hot-reload; initializing protocol flags and host registration")
+		}
+	}
+
+	if len(newArrays) == 0 {
+		return nil
+	}
+
+	// Fetch initiators once for all new arrays.
+	getInitiators := s.getInitiators
+	if s.getInitiatorsFunc != nil {
+		getInitiators = s.getInitiatorsFunc
+	}
+	iscsiInitiators, fcInitiators, nvmeInitiators, err := getInitiators()
+	if err != nil {
+		// Without initiators the protocol flags and host registration cannot be set up. Leaving the
+		// new arrays published would make NodeStage read unset flags and skip the right connector,
+		// so withdraw them (as for a failed host setup) and report the failure. The rest of the
+		// reload stays applied, and the next reload detects the arrays as new and retries.
+		withdrawn := make([]string, 0, len(newArrays))
+		for _, arr := range newArrays {
+			s.Locker.RemoveArray(arr.GlobalID)
+			withdrawn = append(withdrawn, arr.GlobalID)
+		}
+		slices.Sort(withdrawn)
+		log.WithContext(ctx).WithFields(log.Fields{
+			log.FieldComponent: "node",
+			log.FieldOperation: "UpdateArrays",
+			log.FieldError:     err.Error(),
+		}).Error("failed to get initiators for new-array hot-reload; withdrawing the new arrays from the node until the next config reload")
+		return fmt.Errorf("%w for %d system(s) %s: cannot read the node initiators: %v",
+			errNewArrayInitFailed, len(withdrawn), strings.Join(withdrawn, ", "), err)
+	}
+
+	// Phase 1: set protocol flags under the write lock (no I/O).
+	type hostWork struct {
+		arr        *array.PowerStoreArray
+		initiators []string
+	}
+	var work []hostWork
+
+	s.protocolMu.Lock()
+	for _, arr := range newArrays {
+		if arr.BlockProtocol == identifiers.NoneTransport {
+			continue
+		}
+		var useNVME, useFC bool
+		var initiators []string
+		switch arr.BlockProtocol {
+		case identifiers.NVMETCPTransport:
+			useNVME, useFC = true, false
+			initiators = nvmeInitiators
+		case identifiers.NVMEFCTransport:
+			useNVME, useFC = true, true
+			initiators = nvmeInitiators
+		case identifiers.FcTransport:
+			useNVME, useFC = false, true
+			initiators = fcInitiators
+		case identifiers.ISCSITransport:
+			useNVME, useFC = false, false
+			initiators = iscsiInitiators
+		default:
+			useNVME = len(nvmeInitiators) > 0
+			useFC = len(fcInitiators) > 0
+			if useNVME {
+				initiators = nvmeInitiators
+			} else if useFC {
+				initiators = fcInitiators
+			} else {
+				initiators = iscsiInitiators
+			}
+		}
+		s.useNVME[arr.GlobalID] = useNVME
+		s.useFC[arr.GlobalID] = useFC
+		log.WithContext(ctx).WithFields(log.Fields{
+			log.FieldComponent: "node",
+			log.FieldOperation: "UpdateArrays",
+			log.FieldArrayID:   arr.GlobalID,
+			"use_nvme":         useNVME,
+			"use_fc":           useFC,
+		}).Info("protocol flags set for new array on hot-reload")
+		work = append(work, hostWork{arr: arr, initiators: initiators})
+	}
+	s.protocolMu.Unlock()
+
+	// Phase 2: register host on each new array (blocking REST calls, lock released).
+	// Every new array is attempted even if an earlier one fails. A failed array is withdrawn
+	// from this node's array map (SC-14) so NodeStage/NodePublish do not use a system without a
+	// registered host, and so the next config reload detects it as new and retries the setup.
+	// The rest of the reload stays applied; the failures are returned as errNewArrayInitFailed.
+	var setupErrs []string
+	for _, w := range work {
+		log.WithContext(ctx).WithFields(log.Fields{
+			log.FieldComponent: "node",
+			log.FieldOperation: "UpdateArrays",
+			log.FieldArrayID:   w.arr.GlobalID,
+		}).Info("registering host on new array after hot-reload")
+		if err := s.setupHost(w.initiators, w.arr.GetClient(), w.arr.GetIP(), w.arr.GetGlobalID()); err != nil {
+			log.WithContext(ctx).WithFields(log.Fields{
+				log.FieldComponent: "node",
+				log.FieldOperation: "UpdateArrays",
+				log.FieldArrayID:   w.arr.GlobalID,
+				log.FieldError:     err.Error(),
+			}).Error("failed to setup host on new array after hot-reload; withdrawing array from node until the next config reload (SC-14)")
+			s.Locker.RemoveArray(w.arr.GlobalID)
+			setupErrs = append(setupErrs, fmt.Sprintf("%s: %v", w.arr.GlobalID, err))
+			continue
+		}
+		log.WithContext(ctx).WithFields(log.Fields{
+			log.FieldComponent: "node",
+			log.FieldOperation: "UpdateArrays",
+			log.FieldArrayID:   w.arr.GlobalID,
+		}).Info("host registered successfully on new array after hot-reload")
+
+		// Phase 3: for NVMe arrays (TCP or FC), discover targets and establish sessions
+		// so that NodeStageVolume can find the device without a node pod restart.
+		// protocolMu.RLock is used for the flag read only — loginNVMeTargetsForArray
+		// performs all REST I/O outside any mutex (see its locking contract).
+		s.protocolMu.RLock()
+		isNVMe := s.useNVME[w.arr.GlobalID]
+		isFC := s.useFC[w.arr.GlobalID]
+		s.protocolMu.RUnlock()
+		if isNVMe {
+			s.loginNVMeSessionsForArray(ctx, w.arr, isFC)
+		}
+	}
+	if len(setupErrs) > 0 {
+		return fmt.Errorf("%w for %d system(s): %s", errNewArrayInitFailed, len(setupErrs), strings.Join(setupErrs, "; "))
+	}
+	return nil
+}
+
+// errNewArrayInitFailed marks a reload whose configuration was applied but where host setup failed
+// for one or more newly added arrays; those arrays were withdrawn until the next reload.
+var errNewArrayInitFailed = errors.New("new array initialization failed")
+
+// Node reload event reasons.
+const (
+	// EventReasonReloadFailed: the config reload failed and the previous configuration is retained (CG-5).
+	EventReasonReloadFailed = "PowerStoreConfigReloadFailed"
+	// EventReasonNewArrayInitFailed: the reload was applied, but new arrays whose host setup failed
+	// were withdrawn from the node until the next config reload (SC-14).
+	EventReasonNewArrayInitFailed = "PowerStoreNewArrayInitFailed"
+)
+
+// ZoneAwareReload updates the array configuration and emits a CG-5 Warning Kubernetes event if
+// the reload fails (FR-1-B). On success the previous valid configuration is replaced atomically.
+func (s *Service) ZoneAwareReload(configPath string, f fs.Interface, metricsRegistry ...prometheus.Registerer) error {
+	err := s.UpdateArrays(configPath, f, metricsRegistry...)
+	// Arrays may have been added, replaced or withdrawn even when err is set (a partial failure
+	// keeps the rest of the reload), so keep the connectivity probes in line with them either way.
+	s.reconcileConnectivityProbes()
+	if err != nil {
+		reason, summary := EventReasonReloadFailed, "Node array config reload failed, retaining previous configuration"
+		if errors.Is(err, errNewArrayInitFailed) {
+			reason, summary = EventReasonNewArrayInitFailed, "Node array config reload applied, but new arrays were withdrawn until the next reload"
+		}
+		log.WithFields(log.Fields{
+			log.FieldComponent: "node",
+			log.FieldOperation: "ZoneAwareReload",
+			log.FieldError:     err.Error(),
+		}).Error(summary)
+
+		// CG-5: emit a Warning K8s event so the operator is alerted to the reload failure.
+		// Use the same env-var contract as the controller (EnvPodName / EnvDriverNamespace)
+		// because the node DaemonSet sets X_CSI_DRIVER_NAMESPACE but not POD_NAMESPACE.
+		if s.eventRecorder != nil {
+			podName := os.Getenv(identifiers.EnvPodName)
+			if podName == "" {
+				return err // no pod identity — cannot attach event to a namespaced object
+			}
+			namespace := os.Getenv(identifiers.EnvDriverNamespace)
+			if namespace == "" {
+				namespace = "default"
+			}
+			ref := &corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Name:       podName,
+				Namespace:  namespace,
+			}
+			s.eventRecorder.Event(ref, corev1.EventTypeWarning, reason, fmt.Sprintf("%s: %s", summary, err))
+		}
+		return err
+	}
+
+	return nil
+}
+
+// loginNVMeSessionsForArray establishes NVMe sessions for a newly hot-reloaded array so
+// that NodeStageVolume can find the block device without a node pod restart.
+// It is called from UpdateArrays Phase 3 after protocol flags have been set (Phase 1)
+// and the host has been registered on the array (Phase 2).
+//
+// useFC selects the transport:
+//   - false → NVMe/TCP: fetches portal addresses, runs the concurrent
+//     discoverNVMeTCPTargets probe, calls NVMeTCPConnect per target.
+//   - true  → NVMe/FC:  fetches FC-port info, calls DiscoverNVMeFCTargets per
+//     portal, calls NVMeFCConnect per target.
+//
+// Locking contract: MUST NOT be called while protocolMu is held.  All REST I/O
+// (discovery, connect) runs without any mutex.  Successful connects are appended
+// to s.nvmeTargets[arr.GlobalID] under targetsMu.Lock().
+//
+// Per-target errors are logged and skipped; partial login is better than none.
+// A failure fetching target info aborts early with no connect attempt.
+func (s *Service) loginNVMeSessionsForArray(ctx context.Context, arr *array.PowerStoreArray, useFC bool) {
+	if useFC {
+		s.loginNVMeFCSessionsForArray(ctx, arr)
+	} else {
+		s.loginNVMeTCPSessionsForArray(ctx, arr)
+	}
+}
+
+// loginNVMeTCPSessionsForArray is the NVMe/TCP implementation of loginNVMeSessionsForArray.
+func (s *Service) loginNVMeTCPSessionsForArray(ctx context.Context, arr *array.PowerStoreArray) {
+	const protocol = "NVMeTCP"
+	const operation = "loginNVMeTCPSessionsForArray"
+	infoList, err := identifiers.GetNVMETCPTargetsInfoFromStorage(arr.GetClient(), "")
+	if err != nil {
+		log.WithContext(ctx).WithFields(log.Fields{
+			log.FieldComponent: "node",
+			log.FieldOperation: operation,
+			log.FieldArrayID:   arr.GlobalID,
+			log.FieldProtocol:  protocol,
+			log.FieldError:     err.Error(),
+		}).Error("failed to get NVMe/TCP targets from array on hot-reload; NVMe/TCP sessions will not be established")
+		return
+	}
+
+	targets := s.discoverNVMeTCPTargets(ctx, infoList)
+	for _, target := range targets {
+		log.WithContext(ctx).WithFields(log.Fields{
+			log.FieldComponent: "node",
+			log.FieldOperation: operation,
+			log.FieldArrayID:   arr.GlobalID,
+			log.FieldProtocol:  protocol,
+			"target":           fmt.Sprintf("%v", target),
+		}).Info("logging in to NVMe/TCP target for hot-reloaded array")
+		if err := s.nvmeLib.NVMeTCPConnect(target, false); err != nil {
+			log.WithContext(ctx).WithFields(log.Fields{
+				log.FieldComponent: "node",
+				log.FieldOperation: operation,
+				log.FieldArrayID:   arr.GlobalID,
+				log.FieldProtocol:  protocol,
+				log.FieldError:     err.Error(),
+			}).Error("couldn't connect to NVMe/TCP target for hot-reloaded array")
+			continue
+		}
+		s.targetsMu.Lock()
+		s.nvmeTargets[arr.GlobalID] = append(s.nvmeTargets[arr.GlobalID], target.TargetNqn)
+		s.targetsMu.Unlock()
+	}
+}
+
+// loginNVMeFCSessionsForArray is the NVMe/FC implementation of loginNVMeSessionsForArray.
+func (s *Service) loginNVMeFCSessionsForArray(ctx context.Context, arr *array.PowerStoreArray) {
+	const protocol = "NVMeFC"
+	const operation = "loginNVMeFCSessionsForArray"
+	infoList, err := identifiers.GetNVMEFCTargetInfoFromStorage(arr.GetClient(), "")
+	if err != nil {
+		log.WithContext(ctx).WithFields(log.Fields{
+			log.FieldComponent: "node",
+			log.FieldOperation: operation,
+			log.FieldArrayID:   arr.GlobalID,
+			log.FieldProtocol:  protocol,
+			log.FieldError:     err.Error(),
+		}).Error("failed to get NVMe/FC targets from array on hot-reload; NVMe/FC sessions will not be established")
+		return
+	}
+
+	for _, info := range infoList {
+		fcTargets, err := s.nvmeLib.DiscoverNVMeFCTargets(info.Portal, false)
+		if err != nil {
+			log.WithContext(ctx).WithFields(log.Fields{
+				log.FieldComponent: "node",
+				log.FieldOperation: operation,
+				log.FieldArrayID:   arr.GlobalID,
+				log.FieldProtocol:  protocol,
+				log.FieldError:     err.Error(),
+				"portal":           info.Portal,
+			}).Error("couldn't discover NVMe/FC targets for portal on hot-reload; skipping portal")
+			continue
+		}
+		for _, target := range fcTargets {
+			log.WithContext(ctx).WithFields(log.Fields{
+				log.FieldComponent: "node",
+				log.FieldOperation: operation,
+				log.FieldArrayID:   arr.GlobalID,
+				log.FieldProtocol:  protocol,
+				"target":           fmt.Sprintf("%v", target),
+			}).Info("logging in to NVMe/FC target for hot-reloaded array")
+			if err := s.nvmeLib.NVMeFCConnect(target, false); err != nil {
+				log.WithContext(ctx).WithFields(log.Fields{
+					log.FieldComponent: "node",
+					log.FieldOperation: operation,
+					log.FieldArrayID:   arr.GlobalID,
+					log.FieldProtocol:  protocol,
+					log.FieldError:     err.Error(),
+				}).Error("couldn't connect to NVMe/FC target for hot-reloaded array")
+				continue
+			}
+			s.targetsMu.Lock()
+			s.nvmeTargets[arr.GlobalID] = append(s.nvmeTargets[arr.GlobalID], target.TargetNqn)
+			s.targetsMu.Unlock()
+		}
+	}
 }
 
 func (s *Service) initConnectors() {
@@ -372,7 +749,7 @@ func (s *Service) initConnectors() {
 
 	if s.nvmeConnector == nil {
 		s.nvmeConnector = gobrick.NewNVMeConnector(
-			gobrick.NVMeConnectorParams{Chroot: s.opts.NodeChrootPath})
+			gobrick.NVMeConnectorParams{Chroot: s.opts.NodeChrootPath, NVMeCLIPath: s.opts.NVMeCLIPath})
 	}
 
 	if s.ctrlSvc == nil {
@@ -392,6 +769,9 @@ func (s *Service) initConnectors() {
 	if s.nvmeLib == nil {
 		NVMeOpts := make(map[string]string)
 		NVMeOpts["chrootDirectory"] = s.opts.NodeChrootPath
+		if s.opts.NVMeCLIPath != "" {
+			NVMeOpts[gonvme.NVMeCLIBinaryPath] = s.opts.NVMeCLIPath
+		}
 
 		s.nvmeLib = gonvme.NewNVMe(NVMeOpts)
 	}
@@ -446,14 +826,15 @@ func (s *Service) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeR
 	remoteArrayID := volumeHandle.RemoteArrayGlobalID
 	_, stagingPath := getStagingPath(ctx, req.GetStagingTargetPath(), id)
 
-	log.WithContext(ctx).WithFields(log.Fields{
+	// FG-21: access operations log the zone and system identity recorded at provisioning time.
+	log.WithContext(ctx).WithFields(identifiers.WithZoneIdentity(log.Fields{
 		log.FieldComponent:   "node",
 		log.FieldOperation:   "NodeStageVolume",
 		log.FieldVolumeID:    id,
 		log.FieldProtocol:    protocol,
 		log.FieldArrayID:     arrayID,
 		log.FieldStagingPath: stagingPath,
-	}).Info("staging volume")
+	}, req.GetVolumeContext(), arrayID)).Info("staging volume")
 
 	arr, ok := s.Arrays()[arrayID]
 	if !ok {
@@ -512,20 +893,29 @@ func (s *Service) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeR
 			eventRecorder: s.eventRecorder,
 		}
 	} else {
+		eventRecorder := s.eventRecorder
+		if eventRecorder == nil {
+			eventRecorder = initFsCheckEventRecorder(s.opts.KubeConfigPath)
+		}
+		s.protocolMu.RLock()
+		useFC := s.useFC[arr.GlobalID]
+		useNVME := s.useNVME[arr.GlobalID]
+		s.protocolMu.RUnlock()
 		log.WithContext(ctx).WithFields(log.Fields{
 			log.FieldComponent: "node",
 			log.FieldOperation: "NodeStageVolume",
 			log.FieldVolumeID:  id,
 			log.FieldProtocol:  "scsi",
-			"use_fc":           s.useFC[arr.GlobalID],
-			"use_nvme":         s.useNVME[arr.GlobalID],
+			"use_fc":           useFC,
+			"use_nvme":         useNVME,
 		}).Info("using SCSI stager")
 		stager = &SCSIStager{
-			useFC:          s.useFC[arr.GlobalID],
-			useNVME:        s.useNVME[arr.GlobalID],
+			useFC:          useFC,
+			useNVME:        useNVME,
 			iscsiConnector: s.iscsiConnector,
 			nvmeConnector:  s.nvmeConnector,
 			fcConnector:    s.fcConnector,
+			eventRecorder:  eventRecorder,
 		}
 	}
 
@@ -550,6 +940,12 @@ func (s *Service) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeR
 	// cannot consume the request deadline before the surviving array is attempted.
 	skipLocalStage := isMetroFractured && localVolumeDemoted
 	skipRemoteStage := isMetroFractured && !localVolumeDemoted
+	if (skipLocalStage || skipRemoteStage) && array.IsDeferredReplay(ctx) {
+		// Replaying while the metro session is still fractured would skip the demoted array again and the journal
+		// entry would be dropped as reconciled, leaving its paths missing. Fail so the replay is retried later.
+		log.WithContext(ctx).Warnf("[METRO] Deferred stage of volume %s postponed, metro session is still fractured", id)
+		return nil, status.Errorf(codes.Unavailable, "metro session of volume %s is still fractured, deferred stage will be retried", id)
+	}
 	if skipLocalStage {
 		log.WithContext(ctx).Infof("[METRO] Skipping stage of volume %s on node %s for demoted array %s due to Metro Session Fracture", id, s.opts.KubeNodeName, arr.Endpoint)
 	} else if nodeConnectedToLocalArray {
@@ -686,15 +1082,45 @@ func (s *Service) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVol
 
 	id, stagingPath = getStagingPath(ctx, stagingPath, id)
 
-	vol, err := arr.Client.GetVolume(ctx, id)
-	if err != nil {
-		if apiError, ok := err.(gopowerstore.APIError); ok {
-			if !apiError.NotFound() {
-				return nil, status.Errorf(codes.Internal, "issue getting volume %s, error %s", id, err.Error())
+	// When the metro session is fractured the local array may be unreachable (whether it is the demoted side or the
+	// promoted side that lost its peer), so do not wait for the array API. The volume is only needed to resolve the
+	// WWN for FC disconnects; otherwise unstage only needs local node cleanup.
+	skipLocalArray := false
+	lookupTimeout := time.Duration(0)
+	if volumeHandle.IsMetro() {
+		if remoteArray, ok := s.Arrays()[volumeHandle.RemoteArrayGlobalID]; ok {
+			metroSession, localDemoted, metroErr := checkMetroStateFunc(ctx, volumeHandle, arr.GetClient(), remoteArray.GetClient())
+			if metroErr != nil {
+				log.WithContext(ctx).Warnf("[METRO] could not determine metro state for volume %s during unstage: %s", id, metroErr.Error())
+			} else if metroSession != nil && metroSession.IsFractured {
+				if localDemoted || !s.useFC[arr.GlobalID] {
+					log.WithContext(ctx).Infof("[METRO] Skipping array lookup of volume %s on array %s due to Metro Session Fracture", id, arr.Endpoint)
+					skipLocalArray = true
+				} else {
+					lookupTimeout = array.ShortTimeout
+				}
 			}
+		}
+	}
 
-			// Not found due to potentially deleted volume through UI. Still need to unstage.
-			log.WithContext(ctx).Infof("Volume with ID %s not found", id)
+	var vol gopowerstore.Volume
+	if !skipLocalArray {
+		lookupCtx := ctx
+		if lookupTimeout > 0 {
+			var cancel context.CancelFunc
+			lookupCtx, cancel = context.WithTimeout(ctx, lookupTimeout)
+			defer cancel()
+		}
+		vol, err = arr.Client.GetVolume(lookupCtx, id)
+		if err != nil {
+			if apiError, ok := err.(gopowerstore.APIError); ok {
+				if !apiError.NotFound() {
+					return nil, status.Errorf(codes.Internal, "issue getting volume %s, error %s", id, err.Error())
+				}
+
+				// Not found due to potentially deleted volume through UI. Still need to unstage.
+				log.WithContext(ctx).Infof("Volume with ID %s not found", id)
+			}
 		}
 	}
 
@@ -728,6 +1154,7 @@ func (s *Service) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVol
 		device, err = getMapping(id, s.opts.TmpDir, s.Fs)
 		if err != nil {
 			log.WithContext(ctx).Info("no device found. skip device removal")
+			cancelDeferredStage(ctx, volumeHandle, s.opts.KubeNodeName)
 			return &csi.NodeUnstageVolumeResponse{}, nil
 		}
 	}
@@ -736,13 +1163,21 @@ func (s *Service) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVol
 
 	connectorCtx := context.Background()
 
-	if s.useNVME[arr.GlobalID] {
+	s.protocolMu.RLock()
+	unstageUseNVME := s.useNVME[arr.GlobalID]
+	unstageUseFC := s.useFC[arr.GlobalID]
+	s.protocolMu.RUnlock()
+
+	if unstageUseNVME {
 		err = s.nvmeConnector.DisconnectVolumeByDeviceName(connectorCtx, device)
-	} else if s.useFC[arr.GlobalID] {
+	} else if unstageUseFC {
 		log.WithContext(ctx).Infof("WWN of Volume for unstaging: %s", vol.Wwn)
 
-		volumeWWN := vol.Wwn
-		err = s.disconnectFCVolume(ctx, reqID, id, arrayID, device, strings.Split(volumeWWN, ".")[1], logFields)
+		volumeWWN := ""
+		if parts := strings.Split(vol.Wwn, "."); len(parts) > 1 {
+			volumeWWN = parts[1]
+		}
+		err = s.disconnectFCVolume(ctx, reqID, id, arrayID, device, volumeWWN, logFields)
 	} else {
 		err = s.iscsiConnector.DisconnectVolumeByDeviceName(connectorCtx, device)
 	}
@@ -764,12 +1199,25 @@ func (s *Service) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVol
 		log.WithContext(ctx).WithFields(logFields).Warnf("failed to delete vol to device mapping : %s", err.Error())
 	}
 
+	cancelDeferredStage(ctx, volumeHandle, s.opts.KubeNodeName)
+
 	log.WithContext(ctx).WithFields(log.Fields{
 		log.FieldComponent: "node",
 		log.FieldOperation: "NodeUnstageVolume",
 		log.FieldVolumeID:  id,
 	}).Info("unstage completed")
 	return &csi.NodeUnstageVolumeResponse{}, nil
+}
+
+// cancelDeferredStage drops journaled NodeStageVolume requests of a metro volume once it has been unstaged
+// from the node, so a later replay does not try to stage it on a node that no longer uses it.
+func cancelDeferredStage(ctx context.Context, volumeHandle array.VolumeHandle, nodeName string) {
+	if !volumeHandle.IsMetro() {
+		return
+	}
+	if err := cancelJournalEntriesFunc(ctx, volumeHandle.LocalUUID, nodeName, "NodeStageVolume"); err != nil {
+		log.WithContext(ctx).Warnf("[METRO] could not cancel deferred stage of volume %s on node %s: %s", volumeHandle.LocalUUID, nodeName, err.Error())
+	}
 }
 
 // New method implementing FC volume disconnection with retry logic similar to PowerMax
@@ -901,12 +1349,21 @@ func removeRemnantMounts(ctx context.Context, stagingPath string, fs fs.Interfac
 	}
 
 	log.WithContext(ctx).WithFields(logFields).Infof("%d remnant mount exist", len(mounts))
+	var device string
 	for _, mount := range mounts {
+		if device == "" && isEquivalentStagingMountPath(mount.Path, stagingPath) {
+			device = remnantDeviceName(mount)
+		}
 		delete(logFields, "StagingPath")
 		logFields["RemnantPath"] = mount.Path
 		err = fs.GetUtil().Unmount(ctx, mount.Path)
 		if err != nil {
-			return "", fmt.Errorf("could not unmount dev %s: %s", mount.Path, err.Error())
+			// Unmounting one view of the staging path can propagate and remove another.
+			if _, stillMounted, checkErr := getTargetMount(ctx, mount.Path, fs); checkErr == nil && !stillMounted {
+				log.WithContext(ctx).WithFields(logFields).Info("remnant mount already removed")
+				continue
+			}
+			return "", fmt.Errorf("could not unmount path %s: %s", mount.Path, err.Error())
 		}
 		log.WithContext(ctx).WithFields(logFields).Info("unmount without error")
 	}
@@ -916,7 +1373,7 @@ func removeRemnantMounts(ctx context.Context, stagingPath string, fs fs.Interfac
 
 	err = fs.Remove(stagingPath)
 
-	return mounts[0].Device, err
+	return device, err
 }
 
 // NodePublishVolume publishes volume to the node by mounting it to the target path
@@ -966,7 +1423,8 @@ func (s *Service) NodePublishVolume(ctx context.Context, req *csi.NodePublishVol
 	logFields["StagingPath"] = stagingPath
 	logFields["ReadOnly"] = req.GetReadonly()
 
-	log.WithContext(ctx).WithFields(log.Fields{
+	// FG-21: access operations log the zone and system identity recorded at provisioning time.
+	log.WithContext(ctx).WithFields(identifiers.WithZoneIdentity(log.Fields{
 		log.FieldComponent:   "node",
 		log.FieldOperation:   "NodePublishVolume",
 		log.FieldVolumeID:    id,
@@ -975,7 +1433,7 @@ func (s *Service) NodePublishVolume(ctx context.Context, req *csi.NodePublishVol
 		log.FieldTargetPath:  targetPath,
 		log.FieldStagingPath: stagingPath,
 		"read_only":          isRO,
-	}).Info("publishing volume")
+	}, req.GetVolumeContext(), arrayID)).Info("publishing volume")
 	if mountCap := volumeCapability.GetMount(); mountCap != nil {
 		log.WithContext(ctx).WithFields(log.Fields{
 			log.FieldComponent: "node",
@@ -1008,7 +1466,8 @@ func (s *Service) NodePublishVolume(ctx context.Context, req *csi.NodePublishVol
 		}
 	}
 
-	resp, err := publisher.Publish(ctx, logFields, s.Fs, volumeCapability, isRO, targetPath, stagingPath)
+	xfsFormatVersion := req.GetVolumeContext()[identifiers.KeyXFSFormatVersion]
+	resp, err := publisher.Publish(ctx, logFields, s.Fs, volumeCapability, isRO, targetPath, stagingPath, xfsFormatVersion)
 	if err != nil {
 		log.WithContext(ctx).WithFields(log.Fields{
 			log.FieldComponent: "node",
@@ -1121,6 +1580,58 @@ func (s *Service) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublis
 	return &csi.NodeUnpublishVolumeResponse{}, nil
 }
 
+// nfsIPMatchesExportHost returns true when ip is covered by the NFS export host entry.
+// host may be a bare IP, an IP with prefix-length ("10.0.0.1/32"), an IP with a
+// dotted-decimal subnet mask ("10.247.0.0/255.255.0.0") as returned by PowerStore,
+// or a bracketed IPv6 literal with a prefix-length ("[2001:db8::1]/128").
+func nfsIPMatchesExportHost(ip, host string) bool {
+	// Validate the candidate IP first; an empty or malformed IP never matches.
+	nodeAddr := net.ParseIP(ip)
+	if nodeAddr == nil {
+		return false
+	}
+	parts := strings.SplitN(host, "/", 2)
+	// Strip optional brackets from IPv6 literal host addresses (e.g. "[2001:db8::1]").
+	hostIP := strings.Trim(parts[0], "[]")
+	// Exact or semantic match against the address part first.
+	if ip == hostIP {
+		return true
+	}
+	if parsedHost := net.ParseIP(hostIP); parsedHost != nil && nodeAddr.Equal(parsedHost) {
+		return true
+	}
+	if len(parts) != 2 {
+		return false
+	}
+	// Try CIDR prefix notation (e.g. "10.247.0.0/16" or "[2001:db8::]/64").
+	if _, ipNet, err := net.ParseCIDR(hostIP + "/" + parts[1]); err == nil {
+		return ipNet.Contains(nodeAddr)
+	}
+	// Fall back to dotted-decimal mask (PowerStore format: "10.247.0.0/255.255.0.0").
+	networkIP := net.ParseIP(hostIP).To4()
+	maskIP := net.ParseIP(parts[1]).To4()
+	if networkIP == nil || maskIP == nil {
+		return false
+	}
+	ipNet2 := &net.IPNet{IP: networkIP, Mask: net.IPMask(maskIP)}
+	return ipNet2.Contains(nodeAddr)
+}
+
+// readNFSAutoSelectDiscoveredIP reads the auto-select metadata file written during
+// NodeStageVolume and returns the DiscoveredNodeIP field (the storage-NIC /32 IP
+// that was added to the NFS export). Returns "" on any error — best-effort only.
+func readNFSAutoSelectDiscoveredIP(stagingPath string, fsAPI fs.Interface) string {
+	data, err := fsAPI.ReadFile(stagingPath + ".nfs-autoselect.json")
+	if err != nil {
+		return ""
+	}
+	var metadata nfsAutoSelectMetadata
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		return ""
+	}
+	return metadata.DiscoveredNodeIP
+}
+
 // NodeGetVolumeStats returns volume usage stats
 func (s *Service) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error) {
 	volumeID := req.GetVolumeId()
@@ -1197,17 +1708,54 @@ func (s *Service) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVolume
 		hosts = append(hosts, nfsExport.RWHosts...)
 		hosts = append(hosts, nfsExport.RWRootHosts...)
 		attached := false
-		// Extract the IP address from the node ID
+		// Extract the management IP address from the node ID.
 		ipList := identifiers.GetIPListFromString(s.nodeID)
 		if len(ipList) == 0 {
 			return nil, status.Errorf(codes.NotFound, "failed to find IP in nodeID %s", s.nodeID)
 		}
 		nodeIP := ipList[0]
+		// candidateIPs covers every IP that might appear in the NFS export for this node:
+		//   1. The management IP from nodeID (normal NFS and fallback cases).
+		//   2. The discovered storage-NIC IP from the auto-select metadata file (NFS auto-select mode).
+		//   3. When StagingTargetPath is empty (Kubelet volume_stat_calculator calls only pass
+		//      VolumeId + VolumePath), fall back to all non-loopback IPv4 addresses on this node
+		//      because the auto-selected IP must be one of the node's local interface addresses.
+		// CIDR-range host entries (externalAccess / exclusive-access mode) are matched via
+		// nfsIPMatchesExportHost, so the management IP check alone covers those cases.
+		candidateIPs := []string{nodeIP}
+		if s.nfsAutoSelect {
+			var discoveredIP string
+			if stagingPath := req.GetStagingTargetPath(); stagingPath != "" {
+				discoveredIP = readNFSAutoSelectDiscoveredIP(stagingPath, s.Fs)
+			}
+			if discoveredIP != "" && discoveredIP != nodeIP {
+				candidateIPs = append(candidateIPs, discoveredIP)
+			} else if discoveredIP == "" {
+				// Fallback: the auto-selected IP was chosen from the node's local interfaces.
+				// Enumerate them so Kubelet metric-scrape calls (which omit StagingTargetPath)
+				// can still match the export entry. Supports both IPv4 and routable IPv6.
+				if addrs, err := net.InterfaceAddrs(); err == nil {
+					for _, addr := range addrs {
+						if ipNet, ok := addr.(*net.IPNet); ok && !ipNet.IP.IsLoopback() {
+							if ipNet.IP.IsLinkLocalUnicast() {
+								continue
+							}
+							if ifaceIP := ipNet.IP.String(); !slices.Contains(candidateIPs, ifaceIP) {
+								candidateIPs = append(candidateIPs, ifaceIP)
+							}
+						}
+					}
+				}
+			}
+		}
 		for _, host := range hosts {
-			// Extract the IP address from the host (IP/netmask)
-			hostIP := strings.Split(host, "/")[0]
-			if nodeIP == hostIP {
-				attached = true
+			for _, candidate := range candidateIPs {
+				if nfsIPMatchesExportHost(candidate, host) {
+					attached = true
+					break
+				}
+			}
+			if attached {
 				break
 			}
 		}
@@ -1721,7 +2269,7 @@ func (s *Service) discoverNVMeTCPTargets(ctx context.Context, infoList []gobrick
 		go func() {
 			log.WithContext(ctx).WithFields(log.Fields{
 				log.FieldComponent: "node",
-				log.FieldOperation: "NodeGetInfo",
+				log.FieldOperation: "discoverNVMeTCPTargets",
 				log.FieldProtocol:  "NVMeTCP",
 				"portal":           nvmeIP,
 				"network_id":       networkID,
@@ -1749,7 +2297,7 @@ func (s *Service) discoverNVMeTCPTargets(ctx context.Context, infoList []gobrick
 			if res.err != nil {
 				log.WithContext(ctx).WithFields(log.Fields{
 					log.FieldComponent: "node",
-					log.FieldOperation: "NodeGetInfo",
+					log.FieldOperation: "discoverNVMeTCPTargets",
 					log.FieldProtocol:  "NVMeTCP",
 					"portal":           res.portal,
 					log.FieldError:     res.err.Error(),
@@ -1760,7 +2308,7 @@ func (s *Service) discoverNVMeTCPTargets(ctx context.Context, infoList []gobrick
 		case <-ctx.Done():
 			log.WithContext(ctx).WithFields(log.Fields{
 				log.FieldComponent: "node",
-				log.FieldOperation: "NodeGetInfo",
+				log.FieldOperation: "discoverNVMeTCPTargets",
 				log.FieldProtocol:  "NVMeTCP",
 			}).Warn("context deadline reached while discovering NVMeTCP targets; returning targets discovered so far")
 			return nvmeTargets
@@ -1768,6 +2316,18 @@ func (s *Service) discoverNVMeTCPTargets(ctx context.Context, infoList []gobrick
 	}
 
 	return nvmeTargets
+}
+
+// isZoneConfigActive returns true when at least one configured array has a non-empty Zone field,
+// meaning zone-based provisioning is active (CG-1). Used by NodeGetInfo to decide whether to
+// add the zone topology segment to the response.
+func (s *Service) isZoneConfigActive() bool {
+	for _, arr := range s.Arrays() {
+		if arr.Zone != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // NodeGetInfo returns id of the node and topology constraints
@@ -1784,6 +2344,22 @@ func (s *Service) NodeGetInfo(ctx context.Context, _ *csi.NodeGetInfoRequest) (*
 	nodeLabels, err := k8sutils.Kubeclient.GetNodeLabels(ctx, s.opts.KubeNodeName)
 	if err != nil {
 		log.WithContext(ctx).Warnf("failed to get Node Labels with error: %s", err.Error())
+	}
+
+	// CG-1: emit the zone topology segment when zone config is active and the node has the
+	// configured zone label.  The segment coexists with protocol-connectivity segments below.
+	// If the node has no zone label (or zone config is inactive), the segment is omitted —
+	// NodeGetInfo is not an error path for missing zone labels (spec: "segment omitted").
+	if s.opts.ZoneTopologyKey != "" && s.isZoneConfigActive() {
+		if zoneValue, ok := nodeLabels[s.opts.ZoneTopologyKey]; ok && zoneValue != "" {
+			resp.AccessibleTopology.Segments[s.opts.ZoneTopologyKey] = zoneValue
+			log.WithContext(ctx).WithFields(log.Fields{
+				log.FieldComponent: "node",
+				log.FieldOperation: "NodeGetInfo",
+				"zone_key":         s.opts.ZoneTopologyKey,
+				"zone_value":       zoneValue,
+			}).Info("zone topology segment added to NodeGetInfo response")
+		}
 	}
 
 	for _, arr := range s.Arrays() {
@@ -1848,8 +2424,10 @@ func (s *Service) NodeGetInfo(ctx context.Context, _ *csi.NodeGetInfoRequest) (*
 								}).Error("couldn't connect to NVMeFC target")
 							} else {
 								nvmefcConnectCount = nvmefcConnectCount + 1
+								s.targetsMu.Lock()
 								otherTargets := s.nvmeTargets[arr.GlobalID]
 								s.nvmeTargets[arr.GlobalID] = append(otherTargets, target.TargetNqn)
+								s.targetsMu.Unlock()
 							}
 						}
 					}
@@ -1887,8 +2465,10 @@ func (s *Service) NodeGetInfo(ctx context.Context, _ *csi.NodeGetInfoRequest) (*
 							}).Error("couldn't connect to NVMeTCP target")
 							continue
 						}
+						s.targetsMu.Lock()
 						otherTargets := s.nvmeTargets[arr.GlobalID]
 						s.nvmeTargets[arr.GlobalID] = append(otherTargets, target.TargetNqn)
+						s.targetsMu.Unlock()
 						loginToAtleastOneTarget = true
 					}
 					if loginToAtleastOneTarget {
@@ -2003,8 +2583,10 @@ func (s *Service) NodeGetInfo(ctx context.Context, _ *csi.NodeGetInfoRequest) (*
 							}).Error("couldn't connect to iSCSI target")
 							continue
 						}
+						s.targetsMu.Lock()
 						otherTargets := s.iscsiTargets[arr.GlobalID]
 						s.iscsiTargets[arr.GlobalID] = append(otherTargets, target.Target)
+						s.targetsMu.Unlock()
 						loginToAtleastOneTarget = true
 					} else {
 						log.WithContext(ctx).Debugf("Target's Portal %s is not rechable from the node ", target.Portal)

@@ -45,6 +45,7 @@ import (
 	"github.com/dell/gopowerstore"
 	"github.com/apparentlymart/go-cidr/cidr"
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 )
 
 // Name contains default name of the driver, can be overridden
@@ -109,6 +110,16 @@ const (
 	KeyAppType = "csi.dell.com/app_type"
 	// KeyAppTypeOther key value to specify app_type_other
 	KeyAppTypeOther = "csi.dell.com/app_type_other"
+	// KeyZone is the VolumeContext key that records the zone in which the volume was provisioned.
+	// Written by CreateVolume when zone-pool routing selects the array (FG-02, NG-1).
+	// Used by ControllerPublishVolume for defense-in-depth zone affinity enforcement.
+	KeyZone = "csi.dell.com/zone"
+	// KeyZoneSystemGlobalID is the VolumeContext key that records the PowerStore system globalID
+	// that served the zone-pool routing request (FG-02, NG-1).
+	KeyZoneSystemGlobalID = "csi.dell.com/zoneSystemGlobalID"
+	// CSINodeIDAnnotation is the Kubernetes node annotation key that maps driver names to their
+	// CSI node IDs, used for node lookup in ControllerPublishVolume zone affinity checks.
+	CSINodeIDAnnotation = "csi.volume.kubernetes.io/nodeid"
 	// KeyConfigType key value to specify volume config_type
 	KeyConfigType = "csi.dell.com/config_type"
 	// KeyAccessPolicy key value to specify volume access_policy
@@ -224,6 +235,10 @@ var PowerstoreRESTApiTimeout = GetPowerStoreRESTApiTimeout()
 
 // DefaultPowerstoreRESTApiTimeout specifies default timeout for making http requests by Powerstore client
 var DefaultPowerstoreRESTApiTimeout = 120 * time.Second
+
+// DefaultZoneTopologyKey specifies the default topology key used to extract zone information
+// from node topology segments and AccessibilityRequirements when EnvZoneTopologyKey is unset
+var DefaultZoneTopologyKey = "topology.kubernetes.io/zone"
 
 // DefaultVolumeDisconnectMaxRetries specifies the default maximum number of retry attempts for volume disconnection
 var DefaultVolumeDisconnectMaxRetries = 5
@@ -778,8 +793,12 @@ func ReachableEndPoint(endpoint string) bool {
 			ep = net.JoinHostPort(bare, "3260")
 		}
 	}
-	_, err := net.DialTimeout("tcp", ep, 2*time.Second)
-	return err == nil
+	conn, err := net.DialTimeout("tcp", ep, 2*time.Second)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 func GetMountFlags(vc *csi.VolumeCapability) []string {
@@ -855,6 +874,43 @@ func GetPowerStoreRESTApiTimeout() time.Duration {
 		return DefaultPowerstoreRESTApiTimeout
 	}
 	return timeout
+}
+
+// GetZoneTopologyKey retrieves the configured zone-topology-key from the environment, falling back
+// to DefaultZoneTopologyKey when the environment variable is unset or empty.
+//
+// ISSUE-010: the key is validated as a Kubernetes qualified label name before it is returned.
+// An invalid key (e.g. containing spaces, capital-only segments, or characters not allowed by
+// RFC 1123 / Kubernetes label syntax) causes NodeGetInfo to publish a malformed topology segment
+// that never matches any StorageClass allowedTopologies, producing opaque provisioning failures.
+// Failing fast at startup is significantly easier to diagnose than a silent labelling defect.
+func GetZoneTopologyKey() string {
+	if key, ok := csictx.LookupEnv(context.Background(), EnvZoneTopologyKey); ok && key != "" {
+		if errs := k8svalidation.IsQualifiedName(key); len(errs) > 0 {
+			panic(fmt.Sprintf("invalid %s value %q: %s — must be a valid Kubernetes qualified label name",
+				EnvZoneTopologyKey, key, strings.Join(errs, "; ")))
+		}
+		return key
+	}
+	return DefaultZoneTopologyKey
+}
+
+// WithZoneIdentity adds the "zone" and "system" log fields to fields when the volume was provisioned
+// through zone-aware provisioning, i.e. its VolumeContext carries KeyZone (FG-21). The system comes
+// from KeyZoneSystemGlobalID, falling back to systemFallback (the owning array of the volume handle).
+// Volumes without zone identity leave fields untouched. fields is returned for call chaining.
+func WithZoneIdentity(fields map[string]interface{}, volumeContext map[string]string, systemFallback string) map[string]interface{} {
+	zone := volumeContext[KeyZone]
+	if zone == "" {
+		return fields
+	}
+	system := volumeContext[KeyZoneSystemGlobalID]
+	if system == "" {
+		system = systemFallback
+	}
+	fields["zone"] = zone
+	fields["system"] = system
+	return fields
 }
 
 // GetVolumeDisconnectMaxRetries retrieves the maximum number of retry attempts for volume disconnection from env var or returns the default value.

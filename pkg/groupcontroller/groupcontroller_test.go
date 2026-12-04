@@ -11,14 +11,19 @@ package groupcontroller
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/dell/csi-powerstore/v2/pkg/array"
 	"github.com/dell/csi-powerstore/v2/pkg/identifiers"
+	fsutil "github.com/dell/csi-powerstore/v2/pkg/identifiers/fs"
 	"github.com/dell/csi-powerstore/v2/pkg/identifiers/k8sutils"
 	csictx "github.com/dell/gocsi/context"
+	"github.com/dell/gofsutil"
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	ginkgo "github.com/onsi/ginkgo"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	gomega "github.com/onsi/gomega"
 
@@ -26,6 +31,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/record"
 )
 
 type testEnv struct {
@@ -146,3 +152,63 @@ var _ = ginkgo.Describe("CSI GroupController service", func() {
 		gomega.Expect(err.Error()).To(gomega.ContainSubstring("group snapshot ID cannot be empty"))
 	})
 })
+
+// TestZoneAwareReload_GroupController_EmitsWarningEventOnFailure_FR1_B verifies that
+// ZoneAwareReload emits a CG-5 Warning Kubernetes event when the config reload fails
+// (FR-1-B). The test injects a fake event recorder directly into the Service struct
+// (same package access) so no real Kubernetes API call is needed.
+func TestZoneAwareReload_GroupController_EmitsWarningEventOnFailure_FR1_B(t *testing.T) {
+	t.Setenv(identifiers.EnvPodName, "csi-powerstore-groupcontroller-0")
+	t.Setenv(identifiers.EnvDriverNamespace, "powerstore")
+
+	fakeRecorder := record.NewFakeRecorder(10)
+	svc := &Service{
+		eventRecorder: fakeRecorder,
+	}
+
+	// Supply a nonexistent config path so UpdateArrays returns a file-read error,
+	// triggering the CG-5 Warning event path in ZoneAwareReload.
+	realFS := &fsutil.Fs{Util: &gofsutil.FS{}}
+	err := svc.ZoneAwareReload("/nonexistent-groupctrl-config.yaml", realFS)
+	require.Error(t, err, "ZoneAwareReload must propagate the reload error to the caller")
+
+	// Drain the event channel without blocking.
+	var emitted []string
+	for {
+		select {
+		case e := <-fakeRecorder.Events:
+			emitted = append(emitted, e)
+		default:
+			goto done
+		}
+	}
+done:
+	require.NotEmpty(t, emitted, "ZoneAwareReload must emit at least one Warning event on failure (FR-1-B / CG-5)")
+	assert.Contains(t, emitted[0], "Warning", "event type must be Warning")
+	assert.Contains(t, emitted[0], "PowerStoreConfigReloadFailed", "event reason must be PowerStoreConfigReloadFailed")
+	assert.Contains(t, emitted[0], "GroupController array config reload failed", "event message must identify the service")
+}
+
+// TestZoneAwareReload_GroupController_NoEventWhenPodNameMissing_FR1_B verifies that
+// ZoneAwareReload silently skips event emission when POD_NAME is not set (no pod
+// identity available to anchor a namespaced Kubernetes Event).
+func TestZoneAwareReload_GroupController_NoEventWhenPodNameMissing_FR1_B(t *testing.T) {
+	_ = os.Unsetenv(identifiers.EnvPodName)
+	t.Setenv(identifiers.EnvDriverNamespace, "powerstore")
+
+	fakeRecorder := record.NewFakeRecorder(10)
+	svc := &Service{
+		eventRecorder: fakeRecorder,
+	}
+
+	realFS := &fsutil.Fs{Util: &gofsutil.FS{}}
+	err := svc.ZoneAwareReload("/nonexistent-groupctrl-config.yaml", realFS)
+	require.Error(t, err, "ZoneAwareReload must propagate the reload error")
+
+	select {
+	case e := <-fakeRecorder.Events:
+		t.Errorf("expected no event when POD_NAME is unset, but got: %s", e)
+	default:
+		// correct: no event emitted
+	}
+}

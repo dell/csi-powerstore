@@ -253,11 +253,20 @@ func (fsck *FsCheckRunner) run(ctx context.Context) error {
 	return nil
 }
 
-// newNodeEventRecorder creates a record.EventRecorder for the node service FS check events.
-var newNodeEventRecorder = func(kubeConfigPath string) (record.EventRecorder, error) {
-	kubeclient, err := k8sutils.CreateKubeClientSet(kubeConfigPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create Kubernetes client for FS check events: %w", err)
+// newNodeEventRecorder creates a record.EventRecorder and its EventBroadcaster for the node
+// service. It reuses the global k8sutils.Kubeclient when it has already been initialised (e.g.
+// by node.Init) so that the global is not clobbered by a second CreateKubeClientSet call.
+// The caller is responsible for calling broadcaster.Shutdown() during graceful shutdown.
+var newNodeEventRecorder = func(kubeConfigPath string) (record.EventRecorder, record.EventBroadcaster, error) {
+	var kubeclient *k8sutils.K8sClient
+	if k8sutils.Kubeclient != nil && k8sutils.Kubeclient.Clientset != nil {
+		kubeclient = k8sutils.Kubeclient
+	} else {
+		var err error
+		kubeclient, err = k8sutils.CreateKubeClientSet(kubeConfigPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to create Kubernetes client for FS check events: %w", err)
+		}
 	}
 
 	eventBroadcaster := record.NewBroadcaster()
@@ -265,11 +274,11 @@ var newNodeEventRecorder = func(kubeConfigPath string) (record.EventRecorder, er
 
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
-		return nil, fmt.Errorf("failed to add scheme for FS check events: %w", err)
+		return nil, nil, fmt.Errorf("failed to add scheme for FS check events: %w", err)
 	}
 
 	eventRecorder := eventBroadcaster.NewRecorder(scheme, corev1.EventSource{Component: "csi-powerstore-node"})
-	return eventRecorder, nil
+	return eventRecorder, eventBroadcaster, nil
 }
 
 // NewFSCheckRunner creates a new FsCheckRunner instance with the provided configuration
@@ -294,9 +303,11 @@ var (
 	cachedMetadataRetriever retriever.MetadataRetrieverClient
 	metadataRetrieverOnce   sync.Once
 
-	// Cached event recorder shared across all FsCheckRunner instances
-	cachedEventRecorder record.EventRecorder
-	eventRecorderOnce   sync.Once
+	// Cached event recorder and broadcaster shared across all FsCheckRunner instances.
+	// The broadcaster is retained so node.Service.Shutdown() can stop its goroutines.
+	cachedEventRecorder    record.EventRecorder
+	cachedEventBroadcaster record.EventBroadcaster
+	eventRecorderOnce      sync.Once
 )
 
 // initFsCheckMetadataRetriever initializes the metadata retriever.
@@ -309,17 +320,27 @@ func initFsCheckMetadataRetriever() retriever.MetadataRetrieverClient {
 }
 
 // initFsCheckEventRecorder initializes the Kubernetes event recorder for FS check events.
-// Returns a cached singleton instance.
+// Returns a cached singleton recorder. The broadcaster is retained in cachedEventBroadcaster
+// so that node.Service.Shutdown() can stop its goroutines via ShutdownNodeEventBroadcaster.
 func initFsCheckEventRecorder(kubeConfigPath string) record.EventRecorder {
 	eventRecorderOnce.Do(func() {
-		recorder, err := newNodeEventRecorder(kubeConfigPath)
+		recorder, broadcaster, err := newNodeEventRecorder(kubeConfigPath)
 		if err != nil {
 			log.Errorf("Failed to initialize FS check event recorder: %v - PVC events will not be posted", err)
 			return
 		}
 		cachedEventRecorder = recorder
+		cachedEventBroadcaster = broadcaster
 	})
 	return cachedEventRecorder
+}
+
+// ShutdownNodeEventBroadcaster stops the singleton node event broadcaster goroutines.
+// Safe to call multiple times (the vendored broadcaster is idempotent on Shutdown).
+func ShutdownNodeEventBroadcaster() {
+	if cachedEventBroadcaster != nil {
+		cachedEventBroadcaster.Shutdown()
+	}
 }
 
 // SetLogFields sets the structured log fields for the FsCheckRunner instance.

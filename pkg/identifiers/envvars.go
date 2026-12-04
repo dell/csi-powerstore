@@ -37,12 +37,20 @@ const (
 	// used when registering node on PowerStore array
 	EnvNodeNamePrefix = "X_CSI_POWERSTORE_NODE_NAME_PREFIX"
 
+	// EnvZoneTopologyKey is the name of the environment variable which stores the topology key used
+	// to extract zone information from node topology segments and AccessibilityRequirements
+	EnvZoneTopologyKey = "X_CSI_POWERSTORE_ZONE_TOPOLOGY_KEY"
+
 	// EnvMaxVolumesPerNode specifies maximum number of volumes that controller can publish to the node
 	EnvMaxVolumesPerNode = "X_CSI_POWERSTORE_MAX_VOLUMES_PER_NODE"
 
 	// EnvNodeChrootPath is the name of the environment variable which store path to chroot where
 	// to execute iSCSI commands
 	EnvNodeChrootPath = "X_CSI_POWERSTORE_NODE_CHROOT_PATH"
+
+	// EnvNVMeCLIPath is the name of the environment variable which stores an optional absolute
+	// nvme-cli binary path checked before the default locations
+	EnvNVMeCLIPath = "X_CSI_NVME_CLI_PATH"
 
 	// EnvTmpDir is the name of the environment variable which store path to the folder which will be used
 	// for csi-powerstore temporary files
@@ -227,4 +235,11 @@ const (
 
 	// EnvMetricsArrayCBResetTimeout specifies the circuit breaker reset timeout
 	EnvMetricsArrayCBResetTimeout = "X_CSI_METRICS_ARRAY_CB_RESET_TIMEOUT"
+
+	// EnvCapacityPollInterval specifies the background polling interval for
+	// per-system capacity cache refresh (FR-3 zone-pool selection). The value
+	// is parsed as a Go duration string (e.g. "5m", "30s"). Default: "5m".
+	// This env var is set on the controller StatefulSet only — the node plugin
+	// does not poll capacity (FG-08).
+	EnvCapacityPollInterval = "X_CSI_CAPACITY_POLL_INTERVAL"
 )

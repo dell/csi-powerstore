@@ -20,6 +20,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -52,6 +53,9 @@ import (
 	gomega "github.com/onsi/gomega"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -2181,6 +2185,33 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 				gomega.Expect(res).To(gomega.Equal(&csi.NodeStageVolumeResponse{}))
 			})
 
+			ginkgo.It("should fail a deferred replay while the metro session is still fractured", func() {
+				setDefaultClientMocks()
+				originalIsNodeConnectedToArrayFunc := isNodeConnectedToArrayFunc
+				isNodeConnectedToArrayFunc = func(_ context.Context, _ string, _ *array.PowerStoreArray) bool { return true }
+				defer func() { isNodeConnectedToArrayFunc = originalIsNodeConnectedToArrayFunc }()
+				checkMetroStateFunc = func(_ context.Context, _ array.VolumeHandle, _ gopowerstore.Client, _ gopowerstore.Client) (*array.MetroFracturedResponse, bool, error) {
+					return &array.MetroFracturedResponse{IsFractured: true, State: "System_Demoted"}, true, nil
+				}
+				createOrUpdateJournalEntryFunc = func(_ context.Context, _ string, _ array.VolumeHandle, _ string, _ string, _ string, _ []byte) error {
+					ginkgo.Fail("replay must not create a journal entry")
+					return nil
+				}
+
+				ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(array.DeferredMetadataKey, "true"))
+				res, err := nodeSvc.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{
+					VolumeId:          validMetroVolumeHandle,
+					PublishContext:    getValidPublishContext(),
+					StagingTargetPath: nodeStagePrivateDir,
+					VolumeCapability: getCapabilityWithVoltypeAccessFstype(
+						"mount", "single-writer", "ext4",
+					),
+				})
+
+				gomega.Expect(res).To(gomega.BeNil())
+				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Unavailable))
+			})
+
 			ginkgo.It("fails when both arrays are unreachable", func() {
 				// ensure checking metro state will fail
 				clientMock.On("GetVolume", mock.Anything, validBaseVolumeID).Return(gopowerstore.Volume{}, errors.New("source array offline"))
@@ -2404,6 +2435,72 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 				})
 				gomega.Expect(err).To(gomega.BeNil())
 				gomega.Expect(res).To(gomega.Equal(&csi.NodeUnstageVolumeResponse{}))
+			})
+			ginkgo.It("should not query the demoted array when the metro session is fractured", func() {
+				defaultCheck, defaultCancel := checkMetroStateFunc, cancelJournalEntriesFunc
+				defer func() { checkMetroStateFunc, cancelJournalEntriesFunc = defaultCheck, defaultCancel }()
+				checkMetroStateFunc = func(_ context.Context, _ array.VolumeHandle, _ gopowerstore.Client, _ gopowerstore.Client) (*array.MetroFracturedResponse, bool, error) {
+					return &array.MetroFracturedResponse{IsFractured: true, State: "System_Demoted"}, true, nil
+				}
+				var cancelledNode string
+				var cancelledOps []string
+				cancelJournalEntriesFunc = func(_ context.Context, _ string, nodeName string, ops ...string) error {
+					cancelledNode, cancelledOps = nodeName, ops
+					return nil
+				}
+				// no GetVolume mock is registered: querying the demoted array would panic the mock
+				mountInfo := []gofsutil.Info{{Device: validDevName, Path: stagingPath}}
+				fsMock.On("GetUtil").Return(utilMock)
+				fsMock.On("ReadFile", "/proc/self/mountinfo").Return([]byte{}, nil)
+				fsMock.On("ParseProcMounts", mock.Anything, mock.Anything).Return(mountInfo, nil)
+				clientMock.On("GetStorageISCSITargetAddresses", mock.Anything).Return([]gopowerstore.IPPoolAddress{}, nil)
+				utilMock.On("Unmount", mock.Anything, mock.Anything).Return(nil)
+				fsMock.On("Remove", mock.Anything).Return(nil)
+				fsMock.On("WriteFile", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+				iscsiConnectorMock.On("DisconnectVolumeByDeviceName", mock.Anything, mock.Anything).Return(nil)
+				fsMock.On("IsNotExist", mock.Anything).Return(false)
+
+				res, err := nodeSvc.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+					VolumeId:          validMetroVolumeHandle,
+					StagingTargetPath: nodeStagePrivateDir,
+				})
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).To(gomega.Equal(&csi.NodeUnstageVolumeResponse{}))
+				gomega.Expect(cancelledNode).To(gomega.Equal(nodeSvc.opts.KubeNodeName))
+				gomega.Expect(cancelledOps).To(gomega.Equal([]string{"NodeStageVolume"}))
+			})
+			ginkgo.It("should not query the array during fracture when the local side is promoted (survivor demoted)", func() {
+				defaultCheck, defaultCancel := checkMetroStateFunc, cancelJournalEntriesFunc
+				defer func() { checkMetroStateFunc, cancelJournalEntriesFunc = defaultCheck, defaultCancel }()
+				checkMetroStateFunc = func(_ context.Context, _ array.VolumeHandle, _ gopowerstore.Client, _ gopowerstore.Client) (*array.MetroFracturedResponse, bool, error) {
+					return &array.MetroFracturedResponse{IsFractured: true, State: "System_Demoted"}, false, nil
+				}
+				var cancelledNode string
+				var cancelledOps []string
+				cancelJournalEntriesFunc = func(_ context.Context, _ string, nodeName string, ops ...string) error {
+					cancelledNode, cancelledOps = nodeName, ops
+					return nil
+				}
+				// no GetVolume mock is registered: querying the demoted array would panic the mock
+				mountInfo := []gofsutil.Info{{Device: validDevName, Path: stagingPath}}
+				fsMock.On("GetUtil").Return(utilMock)
+				fsMock.On("ReadFile", "/proc/self/mountinfo").Return([]byte{}, nil)
+				fsMock.On("ParseProcMounts", mock.Anything, mock.Anything).Return(mountInfo, nil)
+				clientMock.On("GetStorageISCSITargetAddresses", mock.Anything).Return([]gopowerstore.IPPoolAddress{}, nil)
+				utilMock.On("Unmount", mock.Anything, mock.Anything).Return(nil)
+				fsMock.On("Remove", mock.Anything).Return(nil)
+				fsMock.On("WriteFile", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+				iscsiConnectorMock.On("DisconnectVolumeByDeviceName", mock.Anything, mock.Anything).Return(nil)
+				fsMock.On("IsNotExist", mock.Anything).Return(false)
+
+				res, err := nodeSvc.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+					VolumeId:          validMetroVolumeHandle,
+					StagingTargetPath: nodeStagePrivateDir,
+				})
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).To(gomega.Equal(&csi.NodeUnstageVolumeResponse{}))
+				gomega.Expect(cancelledNode).To(gomega.Equal(nodeSvc.opts.KubeNodeName))
+				gomega.Expect(cancelledOps).To(gomega.Equal([]string{"NodeStageVolume"}))
 			})
 			ginkgo.It("should fail, no targetPath [iSCSI]", func() {
 				mountInfo := []gofsutil.Info{
@@ -2832,7 +2929,7 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 
 				fsMock.On("MkdirAll", validTargetPath, mock.Anything).Return(nil)
 				utilMock.On("GetDiskFormat", mock.Anything, stagingPath).Return("", nil)
-				fsMock.On("ExecCommand", "mkfs.ext4", "-E", "nodiscard", "-F", stagingPath).Return([]byte{}, nil)
+				utilMock.On("FormatWithResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&gofsutil.XFSFormatResult{}, nil)
 				utilMock.On("Mount", mock.Anything, stagingPath, validTargetPath, "").Return(nil)
 
 				res, err := nodeSvc.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
@@ -2855,7 +2952,7 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 
 				fsMock.On("MkdirAll", validTargetPath, mock.Anything).Return(nil)
 				utilMock.On("GetDiskFormat", mock.Anything, stagingPath).Return("", nil)
-				fsMock.On("ExecCommand", "mkfs.ext4", "-E", "nodiscard", "-F", stagingPath).Return([]byte{}, nil)
+				utilMock.On("FormatWithResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&gofsutil.XFSFormatResult{}, nil)
 				utilMock.On("Mount", mock.Anything, stagingPath, validTargetPath, "").Return(nil)
 
 				_, err := nodeSvc.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
@@ -2877,7 +2974,7 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 
 				fsMock.On("MkdirAll", validTargetPath, mock.Anything).Return(nil)
 				utilMock.On("GetDiskFormat", mock.Anything, stagingPath).Return("ext4", nil)
-				fsMock.On("ExecCommand", "mkfs.ext4", "-E", "nodiscard", "-F", stagingPath).Return([]byte{}, nil)
+				utilMock.On("FormatWithResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&gofsutil.XFSFormatResult{}, nil)
 				utilMock.On("Mount", mock.Anything, stagingPath, validTargetPath, "ext4", "ro").Return(nil)
 
 				_, err := nodeSvc.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
@@ -2899,7 +2996,7 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 
 				fsMock.On("MkdirAll", validTargetPath, mock.Anything).Return(errors.New("failed"))
 				utilMock.On("GetDiskFormat", mock.Anything, stagingPath).Return("", nil)
-				fsMock.On("ExecCommand", "mkfs.ext4", "-E", "nodiscard", "-F", stagingPath).Return([]byte{}, nil)
+				utilMock.On("FormatWithResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&gofsutil.XFSFormatResult{}, nil)
 				utilMock.On("Mount", mock.Anything, stagingPath, validTargetPath, "").Return(nil)
 
 				_, err := nodeSvc.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
@@ -2921,7 +3018,7 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 
 				fsMock.On("MkdirAll", validTargetPath, mock.Anything).Return(nil)
 				utilMock.On("GetDiskFormat", mock.Anything, stagingPath).Return("", errors.New("failed"))
-				fsMock.On("ExecCommand", "mkfs.ext4", "-E", "nodiscard", "-F", stagingPath).Return([]byte{}, nil)
+				utilMock.On("FormatWithResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&gofsutil.XFSFormatResult{}, nil)
 				utilMock.On("Mount", mock.Anything, stagingPath, validTargetPath, "").Return(nil)
 
 				_, err := nodeSvc.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
@@ -2943,7 +3040,7 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 
 				fsMock.On("MkdirAll", validTargetPath, mock.Anything).Return(nil)
 				utilMock.On("GetDiskFormat", mock.Anything, stagingPath).Return("ext4", nil)
-				fsMock.On("ExecCommand", "mkfs.ext4", "-E", "nodiscard", "-F", stagingPath).Return([]byte{}, nil)
+				utilMock.On("FormatWithResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&gofsutil.XFSFormatResult{}, nil)
 				utilMock.On("Mount", mock.Anything, stagingPath, validTargetPath, "ext4").Return(nil)
 
 				_, err := nodeSvc.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
@@ -2958,14 +3055,14 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 			})
 		})
 		ginkgo.When("publishing formatting failed", func() {
-			ginkgo.It("should succeed", func() {
+			ginkgo.It("should fail", func() {
 				fsMock.On("GetUtil").Return(utilMock)
 				fsMock.On("ReadFile", "/proc/self/mountinfo").Return([]byte{}, nil).Times(2)
 				fsMock.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{}, nil)
 
 				fsMock.On("MkdirAll", validTargetPath, mock.Anything).Return(nil)
 				utilMock.On("GetDiskFormat", mock.Anything, stagingPath).Return("", nil)
-				fsMock.On("ExecCommand", "mkfs.ext4", "-E", "nodiscard", "-F", stagingPath).Return([]byte{}, errors.New("failed"))
+				utilMock.On("FormatWithResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return((*gofsutil.XFSFormatResult)(nil), errors.New("failed"))
 				utilMock.On("Mount", mock.Anything, stagingPath, validTargetPath, "").Return(nil)
 
 				_, err := nodeSvc.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
@@ -2976,7 +3073,8 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 					VolumeCapability:  getCapabilityWithVoltypeAccessFstype("mount", "single-writer", ""),
 					Readonly:          false,
 				})
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring("can't format staged device"))
+				gomega.Expect(err).To(gomega.HaveOccurred())
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("format failed"))
 			})
 		})
 		ginkgo.When("publishing block volume as mount with multi-writer", func() {
@@ -2988,7 +3086,7 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 				utilMock.On("BindMount", mock.Anything, stagingPath, validTargetPath).Return(nil)
 				fsMock.On("MkdirAll", validTargetPath, mock.Anything).Return(nil)
 				utilMock.On("GetDiskFormat", mock.Anything, stagingPath).Return("", nil)
-				fsMock.On("ExecCommand", "mkfs.ext4", "-E", "nodiscard", "-F", stagingPath).Return([]byte{}, nil)
+				utilMock.On("FormatWithResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&gofsutil.XFSFormatResult{}, nil)
 				utilMock.On("Mount", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 				utilMock.On("Unmount", mock.Anything, mock.Anything).Return(nil)
 				fsMock.On("RemoveAll", mock.Anything).Return(nil)
@@ -3889,7 +3987,7 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 				fsMock.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{}, nil)
 				fsMock.On("MkdirAll", mock.Anything, mock.Anything).Return(nil)
 				utilMock.On("GetDiskFormat", mock.Anything, mock.Anything).Return("", nil)
-				fsMock.On("ExecCommand", "mkfs.ext4", "-E", "nodiscard", "-F", mock.Anything).Return([]byte{}, nil)
+				utilMock.On("FormatWithResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&gofsutil.XFSFormatResult{}, nil)
 				utilMock.On("Mount", mock.Anything, mock.Anything, mock.Anything, "ext4").Return(nil)
 				res, err := nodeSvc.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
 					VolumeId:          validBlockVolumeHandle,
@@ -4211,7 +4309,7 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 			fsMock.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{}, nil)
 			fsMock.On("MkdirAll", mock.Anything, mock.Anything).Return(nil)
 			utilMock.On("GetDiskFormat", mock.Anything, mock.Anything).Return("", nil)
-			fsMock.On("ExecCommand", "mkfs.xfs", "-K", mock.Anything, "-m", mock.Anything).Return([]byte{}, nil)
+			utilMock.On("FormatWithResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&gofsutil.XFSFormatResult{}, nil)
 			utilMock.On("Mount", mock.Anything, mock.Anything, mock.Anything, "xfs", mock.Anything).Return(errors.New("err"))
 			_, err := nodeSvc.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
 				VolumeId:          validBlockVolumeHandle,
@@ -5333,7 +5431,12 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 				Return(gopowerstore.CreateResponse{ID: validHostID}, nil)
 			setDefaultNodeLabelsMock()
 			nodeSvc.opts.NodeNamePrefix = ""
-			_ = nodeSvc.Init()
+			err := nodeSvc.Init()
+			gomega.Ω(err).To(gomega.BeNil())
+			// Keep a block-protocol assertion here to guard the ordering change:
+			// health-monitor parsing must not alter normal block-node initialization.
+			gomega.Ω(nodeSvc.useNFS).To(gomega.BeFalse())
+			gomega.Ω(nodeSvc.isHealthMonitorEnabled).To(gomega.BeTrue())
 
 			res, err := nodeSvc.NodeGetCapabilities(context.Background(), &csi.NodeGetCapabilitiesRequest{})
 			gomega.Ω(err).To(gomega.BeNil())
@@ -5371,6 +5474,122 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 						Type: &csi.NodeServiceCapability_Rpc{
 							Rpc: &csi.NodeServiceCapability_RPC{
 								Type: csi.NodeServiceCapability_RPC_VOLUME_CONDITION,
+							},
+						},
+					},
+				},
+			}))
+		})
+
+		// Tests for CSME-355 / defect #854:
+		// NFS-only nodes must advertise GET_VOLUME_STATS and VOLUME_CONDITION when
+		// X_CSI_HEALTH_MONITOR_ENABLED=true, even though Init() returns early after
+		// detecting no block-protocol initiators.
+		ginkgo.It("should advertise GET_VOLUME_STATS and VOLUME_CONDITION for NFS-only node with health monitor enabled", func() {
+			_ = csictx.Setenv(context.Background(), identifiers.EnvIsHealthMonitorEnabled, "true")
+			defer func() {
+				_ = csictx.Setenv(context.Background(), identifiers.EnvIsHealthMonitorEnabled, "false")
+			}()
+
+			nodeSvc.nodeID = ""
+			fsMock.On("ReadFile", mock.Anything).Return([]byte("my-host-id"), nil)
+			conn, _ := net.Dial("udp", "127.0.0.1:80")
+			fsMock.On("NetDial", mock.Anything).Return(conn, nil)
+			// Return empty initiators so Init() takes the NFS-only early-return path.
+			iscsiConnectorMock.On("GetInitiatorName", mock.Anything).Return([]string{}, nil)
+			nvmeConnectorMock.On("GetInitiatorName", mock.Anything).Return([]string{}, nil)
+			fcConnectorMock.On("GetInitiatorPorts", mock.Anything).Return([]string{}, nil)
+
+			err := nodeSvc.Init()
+			gomega.Ω(err).To(gomega.BeNil())
+			gomega.Ω(nodeSvc.useNFS).To(gomega.BeTrue())
+			gomega.Ω(nodeSvc.isHealthMonitorEnabled).To(gomega.BeTrue())
+
+			res, err := nodeSvc.NodeGetCapabilities(context.Background(), &csi.NodeGetCapabilitiesRequest{})
+			gomega.Ω(err).To(gomega.BeNil())
+			gomega.Ω(res).To(gomega.Equal(&csi.NodeGetCapabilitiesResponse{
+				Capabilities: []*csi.NodeServiceCapability{
+					{
+						Type: &csi.NodeServiceCapability_Rpc{
+							Rpc: &csi.NodeServiceCapability_RPC{
+								Type: csi.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME,
+							},
+						},
+					},
+					{
+						Type: &csi.NodeServiceCapability_Rpc{
+							Rpc: &csi.NodeServiceCapability_RPC{
+								Type: csi.NodeServiceCapability_RPC_EXPAND_VOLUME,
+							},
+						},
+					},
+					{
+						Type: &csi.NodeServiceCapability_Rpc{
+							Rpc: &csi.NodeServiceCapability_RPC{
+								Type: csi.NodeServiceCapability_RPC_SINGLE_NODE_MULTI_WRITER,
+							},
+						},
+					},
+					{
+						Type: &csi.NodeServiceCapability_Rpc{
+							Rpc: &csi.NodeServiceCapability_RPC{
+								Type: csi.NodeServiceCapability_RPC_GET_VOLUME_STATS,
+							},
+						},
+					},
+					{
+						Type: &csi.NodeServiceCapability_Rpc{
+							Rpc: &csi.NodeServiceCapability_RPC{
+								Type: csi.NodeServiceCapability_RPC_VOLUME_CONDITION,
+							},
+						},
+					},
+				},
+			}))
+		})
+
+		ginkgo.It("should not advertise GET_VOLUME_STATS or VOLUME_CONDITION for NFS-only node with health monitor disabled", func() {
+			_ = csictx.Setenv(context.Background(), identifiers.EnvIsHealthMonitorEnabled, "false")
+			defer func() {
+				_ = csictx.Setenv(context.Background(), identifiers.EnvIsHealthMonitorEnabled, "false")
+			}()
+
+			nodeSvc.nodeID = ""
+			fsMock.On("ReadFile", mock.Anything).Return([]byte("my-host-id"), nil)
+			conn, _ := net.Dial("udp", "127.0.0.1:80")
+			fsMock.On("NetDial", mock.Anything).Return(conn, nil)
+			// Return empty initiators so Init() takes the NFS-only early-return path.
+			iscsiConnectorMock.On("GetInitiatorName", mock.Anything).Return([]string{}, nil)
+			nvmeConnectorMock.On("GetInitiatorName", mock.Anything).Return([]string{}, nil)
+			fcConnectorMock.On("GetInitiatorPorts", mock.Anything).Return([]string{}, nil)
+
+			err := nodeSvc.Init()
+			gomega.Ω(err).To(gomega.BeNil())
+			gomega.Ω(nodeSvc.useNFS).To(gomega.BeTrue())
+			gomega.Ω(nodeSvc.isHealthMonitorEnabled).To(gomega.BeFalse())
+
+			res, err := nodeSvc.NodeGetCapabilities(context.Background(), &csi.NodeGetCapabilitiesRequest{})
+			gomega.Ω(err).To(gomega.BeNil())
+			gomega.Ω(res).To(gomega.Equal(&csi.NodeGetCapabilitiesResponse{
+				Capabilities: []*csi.NodeServiceCapability{
+					{
+						Type: &csi.NodeServiceCapability_Rpc{
+							Rpc: &csi.NodeServiceCapability_RPC{
+								Type: csi.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME,
+							},
+						},
+					},
+					{
+						Type: &csi.NodeServiceCapability_Rpc{
+							Rpc: &csi.NodeServiceCapability_RPC{
+								Type: csi.NodeServiceCapability_RPC_EXPAND_VOLUME,
+							},
+						},
+					},
+					{
+						Type: &csi.NodeServiceCapability_Rpc{
+							Rpc: &csi.NodeServiceCapability_RPC{
+								Type: csi.NodeServiceCapability_RPC_SINGLE_NODE_MULTI_WRITER,
 							},
 						},
 					},
@@ -5799,6 +6018,171 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 			})
 		})
 
+		// Issue #887: NFS auto-select attachment-validation fix.
+		// The discovered storage-NIC IP (not the management IP) is added to the export during stage.
+		ginkgo.When("NFS auto-select is enabled [NFS]", func() {
+			const discoveredIP = "10.247.100.5"
+			const stagingMetaPath = nodeStagePrivateDir + ".nfs-autoselect.json"
+
+			ginkgo.BeforeEach(func() {
+				nodeSvc.nfsAutoSelect = true
+			})
+			ginkgo.AfterEach(func() {
+				nodeSvc.nfsAutoSelect = false
+			})
+
+			ginkgo.It("should recognise the discovered storage-NIC IP as attached [not abnormal]", func() {
+				// Export contains the discovered storage-NIC IP, NOT the management IP (127.0.0.1).
+				clientMock.On("GetFS", mock.Anything, validBaseVolumeID).
+					Return(gopowerstore.FileSystem{ID: validBaseVolumeID}, nil)
+				clientMock.On("GetNFSExportByFileSystemID", mock.Anything, validBaseVolumeID).
+					Return(gopowerstore.NFSExport{
+						ID:          "some-export-id",
+						RWRootHosts: []string{discoveredIP + "/255.255.255.255"},
+					}, nil)
+
+				// Metadata file is present and records the discovered IP.
+				metaBytes, _ := json.Marshal(nfsAutoSelectMetadata{
+					DiscoveredNodeIP: discoveredIP,
+					NasIP:            "10.247.27.113",
+					ExportID:         "some-export-id",
+					HostsListType:    "RWRootHosts",
+				})
+				fsMock.On("ReadFile", stagingMetaPath).Return(metaBytes, nil)
+				// Mount and ReadDir succeed so we reach the FsInfo path.
+				fsMock.On("ReadFile", "/proc/self/mountinfo").Return([]byte{}, nil)
+				fsMock.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{
+					{Device: validDevName, Path: validTargetPath},
+				}, nil)
+
+				req := &csi.NodeGetVolumeStatsRequest{
+					VolumeId:          validNfsVolumeID,
+					VolumePath:        validTargetPath,
+					StagingTargetPath: nodeStagePrivateDir,
+				}
+				res, err := nodeSvc.NodeGetVolumeStats(context.Background(), req)
+
+				// ReadDir on the real host path is not accessible in unit tests,
+				// so the response will report "volume path not accessible" — not "not attached".
+				// This confirms that the attachment check passed.
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).NotTo(gomega.BeNil())
+				gomega.Expect(res.VolumeCondition.Message).NotTo(gomega.ContainSubstring("is not attached to NFS export"))
+			})
+
+			ginkgo.It("should return abnormal when metadata file is missing and management IP not in export", func() {
+				// Export contains only the discovered storage-NIC IP, no metadata file.
+				clientMock.On("GetFS", mock.Anything, validBaseVolumeID).
+					Return(gopowerstore.FileSystem{ID: validBaseVolumeID}, nil)
+				clientMock.On("GetNFSExportByFileSystemID", mock.Anything, validBaseVolumeID).
+					Return(gopowerstore.NFSExport{
+						ID:          "some-export-id",
+						RWRootHosts: []string{discoveredIP + "/255.255.255.255"},
+					}, nil)
+
+				// Metadata file is absent.
+				fsMock.On("ReadFile", stagingMetaPath).Return(nil, os.ErrNotExist)
+
+				req := &csi.NodeGetVolumeStatsRequest{
+					VolumeId:          validNfsVolumeID,
+					VolumePath:        validTargetPath,
+					StagingTargetPath: nodeStagePrivateDir,
+				}
+				res, err := nodeSvc.NodeGetVolumeStats(context.Background(), req)
+
+				gomega.Expect(err).To(gomega.BeNil())
+				// With the interface fallback the driver enumerates local addresses; since
+				// the test machine does not have discoveredIP the response remains abnormal.
+				gomega.Expect(res.VolumeCondition.Abnormal).To(gomega.BeTrue())
+				gomega.Expect(res.VolumeCondition.Message).To(gomega.ContainSubstring("is not attached to NFS export"))
+			})
+
+			// Issue #887 review (critical): Kubelet's volume_stat_calculator passes only
+			// VolumeId and VolumePath — StagingTargetPath is OPTIONAL in CSI spec v1.11.0
+			// and is intentionally omitted for routine metric scrapes. The driver must not
+			// crash and must attempt the interface-address fallback.
+			ginkgo.It("should not panic when StagingTargetPath is empty [Kubelet-style call]", func() {
+				// Export contains only the auto-selected storage-NIC IP.
+				clientMock.On("GetFS", mock.Anything, validBaseVolumeID).
+					Return(gopowerstore.FileSystem{ID: validBaseVolumeID}, nil)
+				clientMock.On("GetNFSExportByFileSystemID", mock.Anything, validBaseVolumeID).
+					Return(gopowerstore.NFSExport{
+						ID:          "some-export-id",
+						RWRootHosts: []string{discoveredIP + "/255.255.255.255"},
+					}, nil)
+				// No fsMock.ReadFile expectation: StagingTargetPath is "" so metadata is not read.
+
+				req := &csi.NodeGetVolumeStatsRequest{
+					VolumeId:          validNfsVolumeID,
+					VolumePath:        validTargetPath,
+					StagingTargetPath: "", // Kubelet omits this for routine metric scrapes
+				}
+				res, err := nodeSvc.NodeGetVolumeStats(context.Background(), req)
+
+				// The fallback enumerates local interfaces; since the test machine does not
+				// have discoveredIP as a local address the result is abnormal, but crucially
+				// no panic occurs and the interface-fallback code path is exercised.
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).NotTo(gomega.BeNil())
+				gomega.Expect(res.VolumeCondition).NotTo(gomega.BeNil())
+			})
+		})
+
+		// Issue #887: externalAccess / exclusive-access CIDR matching fix.
+		// The NFS export contains a CIDR range entry instead of an exact host IP.
+		ginkgo.When("NFS export uses CIDR range (externalAccess / exclusive-access) [NFS]", func() {
+			ginkgo.It("should recognise nodeIP within the CIDR as attached [not abnormal]", func() {
+				// 127.0.0.0/255.0.0.0 covers validNodeID's IP 127.0.0.1.
+				clientMock.On("GetFS", mock.Anything, validBaseVolumeID).
+					Return(gopowerstore.FileSystem{ID: validBaseVolumeID}, nil)
+				clientMock.On("GetNFSExportByFileSystemID", mock.Anything, validBaseVolumeID).
+					Return(gopowerstore.NFSExport{
+						ID:      "some-export-id",
+						RWHosts: []string{"127.0.0.0/255.0.0.0"},
+					}, nil)
+
+				// Mount check succeeds.
+				fsMock.On("ReadFile", "/proc/self/mountinfo").Return([]byte{}, nil)
+				fsMock.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{
+					{Device: validDevName, Path: validTargetPath},
+				}, nil)
+
+				req := &csi.NodeGetVolumeStatsRequest{
+					VolumeId:   validNfsVolumeID,
+					VolumePath: validTargetPath,
+				}
+				res, err := nodeSvc.NodeGetVolumeStats(context.Background(), req)
+
+				// ReadDir fails (unit-test host path), confirming attachment check passed.
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).NotTo(gomega.BeNil())
+				gomega.Expect(res.VolumeCondition.Message).NotTo(gomega.ContainSubstring("is not attached to NFS export"))
+			})
+
+			ginkgo.It("should return abnormal when nodeIP is outside the CIDR range", func() {
+				// 10.0.0.0/255.0.0.0 does NOT cover 127.0.0.1.
+				clientMock.On("GetFS", mock.Anything, validBaseVolumeID).
+					Return(gopowerstore.FileSystem{ID: validBaseVolumeID}, nil)
+				clientMock.On("GetNFSExportByFileSystemID", mock.Anything, validBaseVolumeID).
+					Return(gopowerstore.NFSExport{
+						ID:      "some-export-id",
+						RWHosts: []string{"10.0.0.0/255.0.0.0"},
+					}, nil)
+
+				req := &csi.NodeGetVolumeStatsRequest{VolumeId: validNfsVolumeID, VolumePath: validTargetPath}
+				res, err := nodeSvc.NodeGetVolumeStats(context.Background(), req)
+
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).To(gomega.Equal(&csi.NodeGetVolumeStatsResponse{
+					Usage: usage,
+					VolumeCondition: &csi.VolumeCondition{
+						Abnormal: true,
+						Message:  fmt.Sprintf("host %s is not attached to NFS export for filesystem %s", validNodeID, validBaseVolumeID),
+					},
+				}))
+			})
+		})
+
 		ginkgo.When("NFS export found as expected [NFS]", func() {
 			ginkgo.It("should return stats as abnormal with ReadDir() error", func() {
 				clientMock.On("GetFS", mock.Anything, validBaseVolumeID).
@@ -6019,6 +6403,24 @@ func TestGetNodeOptions(t *testing.T) {
 		if opts.MaxVolumesPerNode != 0 {
 			t.Errorf("expected MaxVolumesPerNode to default to 0, got %d", opts.MaxVolumesPerNode)
 		}
+	})
+
+	// ER-K8S-BR88942-001 FR-1: zone-topology-key driver parameter default/override.
+	t.Run("default zone topology key when unset", func(t *testing.T) {
+		ctx := context.Background()
+		_ = csictx.Setenv(ctx, identifiers.EnvZoneTopologyKey, "")
+
+		opts := getNodeOptions()
+		assert.Equal(t, "topology.kubernetes.io/zone", opts.ZoneTopologyKey)
+	})
+
+	t.Run("custom zone topology key accepted and plumbed through", func(t *testing.T) {
+		ctx := context.Background()
+		_ = csictx.Setenv(ctx, identifiers.EnvZoneTopologyKey, "topology.example.com/zone")
+		defer func() { _ = csictx.Setenv(ctx, identifiers.EnvZoneTopologyKey, "") }()
+
+		opts := getNodeOptions()
+		assert.Equal(t, "topology.example.com/zone", opts.ZoneTopologyKey)
 	})
 }
 
@@ -9112,6 +9514,278 @@ func TestRemoveRemnantMounts(t *testing.T) {
 	})
 }
 
+func TestGetRemnantTargetMountsMatchesSymlinkedKubeletPath(t *testing.T) {
+	target := "/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/volume"
+	remnantPath := "/noderoot/apps/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/volume"
+	mockFs := new(mocks.FsInterface)
+	mockFs.On("ReadFile", procMountsPath).Return([]byte("data"), nil).Twice()
+	mockFs.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{
+		{Device: "/dev/nvme1n1", Path: remnantPath},
+	}, nil)
+
+	mounts, found, err := getRemnantTargetMounts(context.Background(), target, mockFs)
+
+	assert.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, []gofsutil.Info{{Device: "/dev/nvme1n1", Path: remnantPath}}, mounts)
+	mockFs.AssertExpectations(t)
+}
+
+func TestIsEquivalentStagingMountPath(t *testing.T) {
+	const kubeletTarget = "/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1"
+	tests := []struct {
+		name      string
+		mountPath string
+		target    string
+		want      bool
+	}{
+		{"exact path", kubeletTarget, kubeletTarget, true},
+		{"exact path with trailing slash", kubeletTarget + "/", kubeletTarget, true},
+		{"chroot prefixed kubelet path", "/noderoot" + kubeletTarget, kubeletTarget, true},
+		{"chroot prefixed relative path", "/noderoot/test/stage/vol1", "test/stage/vol1", true},
+		{"chroot prefixed with double slash", "/noderoot//test/stage/vol1", "test/stage/vol1", true},
+		{"symlinked kubelet root", "/noderoot/apps/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1", kubeletTarget, true},
+		{"symlinked kubelet root without kubelet folder", "/noderoot/data/k8s-node/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1", kubeletTarget, true},
+		{"custom kubelet dir prefixed by chroot", "/noderoot/var/data/k8s/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1", "/var/data/k8s/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1", true},
+		{"kubelet folder repeated in host path", "/noderoot/kubelet/root/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1", kubeletTarget, true},
+		{"block staging path symlinked", "/noderoot/apps/kubelet/plugins/kubernetes.io/csi/volumeDevices/staging/pv1/vol1", "/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/staging/pv1/vol1", true},
+		{"volume id prefix of another volume", "/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol10", kubeletTarget, false},
+		{"chroot prefixed volume id prefix", "/noderoot/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol10", kubeletTarget, false},
+		{"partial folder name before target", "/noderoot/xtest/stage/vol1", "test/stage/vol1", false},
+		{"different staging hash", "/noderoot/apps/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/other/globalmount/vol1", kubeletTarget, false},
+		{"different driver", "/noderoot/apps/kubelet/plugins/kubernetes.io/csi/other.dellemc.com/hash/globalmount/vol1", kubeletTarget, false},
+		{"nested mount is not equivalent", kubeletTarget + "/sub", kubeletTarget, false},
+		{"unrelated path", "/var/lib/other", "/var/lib/test", false},
+		{"root target", "/var/lib/test", "/", false},
+		{"empty target", "/var/lib/test", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isEquivalentStagingMountPath(tt.mountPath, tt.target))
+		})
+	}
+}
+
+func TestIsRemnantTargetMount(t *testing.T) {
+	const target = "/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1"
+	tests := []struct {
+		name      string
+		mountPath string
+		want      bool
+	}{
+		{"staging path", target, true},
+		{"nested under staging path", target + "/sub/dir", true},
+		{"nested under symlinked chroot view", "/noderoot/apps/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1/sub", true},
+		{"parent of staging path", "/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount", false},
+		{"sibling volume", "/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol10/sub", false},
+		{"root", "/", false},
+		{"relative path", "other/path", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isRemnantTargetMount(tt.mountPath, target))
+		})
+	}
+}
+
+func TestRemnantDeviceName(t *testing.T) {
+	tests := []struct {
+		name  string
+		mount gofsutil.Info
+		want  string
+	}{
+		{"filesystem mount", gofsutil.Info{Device: "/dev/nvme1n1", Source: "/dev/nvme1n1"}, "nvme1n1"},
+		{"multipath filesystem mount", gofsutil.Info{Device: "/dev/mapper/mpatha", Source: "/dev/mapper/mpatha"}, "mpatha"},
+		{"devtmpfs bind mount", gofsutil.Info{Device: "devtmpfs", Source: "/dev/sdb"}, "sdb"},
+		{"udev bind mount", gofsutil.Info{Device: "udev", Source: "/dev/sdc"}, "sdc"},
+		{"deleted device bind mount", gofsutil.Info{Device: "devtmpfs", Source: "/dev/nvme1n1/deleted"}, "nvme1n1"},
+		{"unresolved devtmpfs source", gofsutil.Info{Device: "devtmpfs", Source: "devtmpfs"}, ""},
+		{"empty device", gofsutil.Info{}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, remnantDeviceName(tt.mount))
+		})
+	}
+}
+
+func TestGetRemnantTargetMounts(t *testing.T) {
+	const target = "/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1"
+
+	t.Run("matches chroot prefixed kubelet path", func(t *testing.T) {
+		remnant := gofsutil.Info{Device: "devtmpfs", Source: "/dev/sdb", Path: "/noderoot" + target}
+		mockFs := new(mocks.FsInterface)
+		mockFs.On("ReadFile", procMountsPath).Return([]byte("data"), nil).Twice()
+		mockFs.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{
+			remnant,
+			{Device: "/dev/sdc", Path: "/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol10"},
+		}, nil).Once()
+
+		mounts, found, err := getRemnantTargetMounts(context.Background(), target, mockFs)
+
+		assert.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, []gofsutil.Info{remnant}, mounts)
+		mockFs.AssertExpectations(t)
+	})
+
+	t.Run("orders nested mounts before their parents", func(t *testing.T) {
+		parent := gofsutil.Info{Device: "/dev/sdb", Path: "/noderoot/apps/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1"}
+		nested := gofsutil.Info{Device: "/dev/sdc", Path: target + "/sub/dir"}
+		staging := gofsutil.Info{Device: "/dev/sdb", Path: target}
+		mockFs := new(mocks.FsInterface)
+		mockFs.On("ReadFile", procMountsPath).Return([]byte("data"), nil).Twice()
+		mockFs.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{staging, parent, nested}, nil).Once()
+
+		mounts, found, err := getRemnantTargetMounts(context.Background(), target, mockFs)
+
+		assert.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, []gofsutil.Info{nested, staging, parent}, mounts)
+		mockFs.AssertExpectations(t)
+	})
+
+	t.Run("no match", func(t *testing.T) {
+		mockFs := new(mocks.FsInterface)
+		mockFs.On("ReadFile", procMountsPath).Return([]byte("data"), nil).Twice()
+		mockFs.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{
+			{Device: "/dev/sdc", Path: "/noderoot/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/other/globalmount/vol1"},
+		}, nil).Once()
+
+		mounts, found, err := getRemnantTargetMounts(context.Background(), target, mockFs)
+
+		assert.NoError(t, err)
+		assert.False(t, found)
+		assert.Empty(t, mounts)
+		mockFs.AssertExpectations(t)
+	})
+}
+
+func TestRemoveRemnantMountsPropagatedViews(t *testing.T) {
+	const stagingPath = "/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1"
+	chrootView := gofsutil.Info{Device: "devtmpfs", Source: "/dev/nvme1n1", Path: "/noderoot/apps/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1"}
+	stagingView := gofsutil.Info{Device: "devtmpfs", Source: "/dev/nvme1n1", Path: stagingPath}
+	unmountErr := errors.New("unmount failed: invalid argument")
+
+	t.Run("skips a view removed by propagation", func(t *testing.T) {
+		mockFs := new(mocks.FsInterface)
+		utilMock := new(mocks.UtilInterface)
+		mockFs.On("GetUtil").Return(utilMock)
+		mockFs.On("ReadFile", procMountsPath).Return([]byte("data"), nil).Times(4)
+		mockFs.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{stagingView, chrootView}, nil).Once()
+		mockFs.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{}, nil).Once()
+		utilMock.On("Unmount", mock.Anything, stagingPath).Return(nil).Once()
+		utilMock.On("Unmount", mock.Anything, chrootView.Path).Return(unmountErr).Once()
+		mockFs.On("Remove", stagingPath).Return(nil).Once()
+
+		device, err := removeRemnantMounts(context.Background(), stagingPath, mockFs, log.Fields{})
+
+		assert.NoError(t, err)
+		assert.Equal(t, "nvme1n1", device)
+		mockFs.AssertExpectations(t)
+		utilMock.AssertExpectations(t)
+	})
+
+	t.Run("fails when a view is still mounted", func(t *testing.T) {
+		mockFs := new(mocks.FsInterface)
+		utilMock := new(mocks.UtilInterface)
+		mockFs.On("GetUtil").Return(utilMock)
+		mockFs.On("ReadFile", procMountsPath).Return([]byte("data"), nil).Times(4)
+		mockFs.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{stagingView, chrootView}, nil).Twice()
+		utilMock.On("Unmount", mock.Anything, stagingPath).Return(unmountErr).Once()
+
+		_, err := removeRemnantMounts(context.Background(), stagingPath, mockFs, log.Fields{})
+
+		assert.ErrorContains(t, err, "could not unmount path "+stagingPath)
+		mockFs.AssertExpectations(t)
+		utilMock.AssertExpectations(t)
+	})
+
+	t.Run("returns no device when only nested mounts remain", func(t *testing.T) {
+		nested := gofsutil.Info{Device: "/dev/sdc", Path: stagingPath + "/sub"}
+		mockFs := new(mocks.FsInterface)
+		utilMock := new(mocks.UtilInterface)
+		mockFs.On("GetUtil").Return(utilMock)
+		mockFs.On("ReadFile", procMountsPath).Return([]byte("data"), nil).Twice()
+		mockFs.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{nested}, nil).Once()
+		utilMock.On("Unmount", mock.Anything, nested.Path).Return(nil).Once()
+		mockFs.On("Remove", stagingPath).Return(nil).Once()
+
+		device, err := removeRemnantMounts(context.Background(), stagingPath, mockFs, log.Fields{})
+
+		assert.NoError(t, err)
+		assert.Empty(t, device)
+		mockFs.AssertExpectations(t)
+		utilMock.AssertExpectations(t)
+	})
+}
+
+func TestUnstageVolumeRemnantMounts(t *testing.T) {
+	busyErr := errors.New("device or resource busy")
+
+	t.Run("unmounts chroot prefixed remnant after active mount", func(t *testing.T) {
+		const stagingPath = "test/stage/vol1"
+		remnantPath := "/noderoot/" + stagingPath
+		mountInfo := []gofsutil.Info{{Device: "/dev/sdb", Path: stagingPath}, {Device: "/dev/sdb", Path: remnantPath}}
+		mockFs := new(mocks.FsInterface)
+		utilMock := new(mocks.UtilInterface)
+		mockFs.On("GetUtil").Return(utilMock)
+		mockFs.On("ReadFile", procMountsPath).Return([]byte("data"), nil).Times(4)
+		mockFs.On("ParseProcMounts", mock.Anything, mock.Anything).Return(mountInfo, nil).Twice()
+		utilMock.On("Unmount", mock.Anything, stagingPath).Return(nil).Twice()
+		mockFs.On("Remove", stagingPath).Return(busyErr).Once()
+		mockFs.On("IsDeviceOrResourceBusy", busyErr).Return(true).Once()
+		utilMock.On("Unmount", mock.Anything, remnantPath).Return(nil).Once()
+		mockFs.On("Remove", stagingPath).Return(nil).Once()
+
+		device, err := unstageVolume(context.Background(), stagingPath, "vol1", log.Fields{}, mockFs)
+
+		assert.NoError(t, err)
+		assert.Equal(t, "sdb", device)
+		mockFs.AssertExpectations(t)
+		utilMock.AssertExpectations(t)
+	})
+
+	t.Run("repeated unstage cleans symlinked remnant then is idempotent", func(t *testing.T) {
+		const stagingPath = "/var/lib/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1"
+		remnant := gofsutil.Info{
+			Device: "devtmpfs",
+			Source: "/dev/nvme1n1/deleted",
+			Path:   "/noderoot/apps/kubelet/plugins/kubernetes.io/csi/csi-powerstore.dellemc.com/hash/globalmount/vol1",
+		}
+		notExistErr := errors.New("no such file or directory")
+		mockFs := new(mocks.FsInterface)
+		utilMock := new(mocks.UtilInterface)
+		mockFs.On("GetUtil").Return(utilMock)
+		mockFs.On("ReadFile", procMountsPath).Return([]byte("data"), nil).Times(6)
+
+		// Retry after the first attempt: no active mount, only the remnant view.
+		mockFs.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{remnant}, nil).Twice()
+		mockFs.On("Remove", stagingPath).Return(busyErr).Once()
+		mockFs.On("IsDeviceOrResourceBusy", busyErr).Return(true).Once()
+		utilMock.On("Unmount", mock.Anything, remnant.Path).Return(nil).Once()
+		mockFs.On("Remove", stagingPath).Return(nil).Once()
+
+		device, err := unstageVolume(context.Background(), stagingPath, "vol1", log.Fields{}, mockFs)
+
+		assert.NoError(t, err)
+		assert.Equal(t, "nvme1n1", device)
+
+		// Kubelet retries again after cleanup succeeded.
+		mockFs.On("ParseProcMounts", mock.Anything, mock.Anything).Return([]gofsutil.Info{}, nil).Once()
+		mockFs.On("Remove", stagingPath).Return(notExistErr).Once()
+		mockFs.On("IsDeviceOrResourceBusy", notExistErr).Return(false).Once()
+		mockFs.On("IsNotExist", notExistErr).Return(true).Once()
+
+		device, err = unstageVolume(context.Background(), stagingPath, "vol1", log.Fields{}, mockFs)
+
+		assert.NoError(t, err)
+		assert.Empty(t, device)
+		mockFs.AssertExpectations(t)
+		utilMock.AssertExpectations(t)
+	})
+}
+
 func TestCountActiveSessionsInitiators(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -9726,5 +10400,250 @@ func TestEncodeIPForNodeID(t *testing.T) {
 		ip := net.ParseIP("10.0.0.1")
 		result := encodeIPForNodeID(ip)
 		assert.Equal(t, "10.0.0.1", result, "IPv4 node ID format must be unchanged")
+	})
+}
+
+// ---------------------------------------------------------------------------
+// ER-K8S-BR88942-001 FR-2 Scenario: NodeGetInfo zone topology (CG-1)
+// ---------------------------------------------------------------------------
+
+// buildZoneNodeSvc creates a minimal node Service for zone topology tests.
+// localClient is the gopowerstore mock for array API calls; kubeClient is the K8s fake client.
+func buildZoneNodeSvc(zoneKey string, localArrays map[string]*array.PowerStoreArray, kubeClient *k8sutils.K8sClient) *Service {
+	// Use a local fs mock so we don't share state with the Ginkgo global fsMock.
+	localFs := new(mocks.FsInterface)
+	svc := &Service{
+		Fs:          localFs,
+		nodeID:      validNodeID,
+		initialized: true,
+		opts: Opts{
+			KubeNodeName:    "node1",
+			ZoneTopologyKey: zoneKey,
+		},
+	}
+	svc.iscsiTargets = make(map[string][]string)
+	svc.nvmeTargets = make(map[string][]string)
+	svc.useFC = make(map[string]bool)
+	svc.useNVME = make(map[string]bool)
+	svc.SetArrays(localArrays)
+	for _, a := range localArrays {
+		svc.SetDefaultArray(a)
+		break
+	}
+	k8sutils.Kubeclient = kubeClient
+	return svc
+}
+
+// ER-K8S-BR88942-001 FR-2 NodeGetInfo Scenario (CG-1): when zone config is active and the node
+// has the zone label, the zone segment is included in AccessibleTopology.
+func TestNodeGetInfo_ZoneSegment_Included_CG1(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	// getBaseClient returns node "node1" with label topology.kubernetes.io/zone = "zone1".
+	kubeClient := getBaseClient()
+
+	// Use a fresh local mock for array API calls.
+	localClient := new(gopowerstoremock.Client)
+	// GetNASServers returns empty → NFS disabled → only zone segment in response.
+	localClient.On("GetNASServers", mock.Anything).Return([]gopowerstore.NAS{}, nil).Once()
+
+	// One array with Zone="zone1" — zone config is active.
+	ps001 := &array.PowerStoreArray{
+		GlobalID:      "PS-001",
+		Endpoint:      "https://192.168.1.1/api/rest",
+		BlockProtocol: identifiers.NoneTransport,
+		Zone:          "zone1",
+		Client:        localClient,
+	}
+
+	svc := buildZoneNodeSvc("topology.kubernetes.io/zone",
+		map[string]*array.PowerStoreArray{"PS-001": ps001}, kubeClient)
+
+	resp, err := svc.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+	assert.NotNil(t, resp.AccessibleTopology)
+	assert.Equal(t, "zone1", resp.AccessibleTopology.Segments["topology.kubernetes.io/zone"],
+		"zone topology segment must be present when node has zone label and zone config is active (CG-1)")
+}
+
+// ER-K8S-BR88942-001 FR-2 NodeGetInfo Scenario (CG-1): when zone config is active but the node
+// has NO zone label, the zone segment is omitted (not an error).
+func TestNodeGetInfo_ZoneSegment_Omitted_WhenNodeHasNoLabel_CG1(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	noZoneLabelClient := &k8sutils.K8sClient{
+		Clientset: fake.NewClientset([]runtime.Object{
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "node1",
+					Labels: map[string]string{}, // no zone label
+				},
+			},
+		}...),
+	}
+
+	localClient := new(gopowerstoremock.Client)
+	localClient.On("GetNASServers", mock.Anything).Return([]gopowerstore.NAS{}, nil).Once()
+
+	ps001 := &array.PowerStoreArray{
+		GlobalID:      "PS-001",
+		Endpoint:      "https://192.168.1.1/api/rest",
+		BlockProtocol: identifiers.NoneTransport,
+		Zone:          "zone1",
+		Client:        localClient,
+	}
+
+	svc := buildZoneNodeSvc("topology.kubernetes.io/zone",
+		map[string]*array.PowerStoreArray{"PS-001": ps001}, noZoneLabelClient)
+
+	resp, err := svc.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+	assert.NoError(t, err, "missing zone label must not cause an error (CG-1)")
+	assert.NotNil(t, resp)
+	assert.NotNil(t, resp.AccessibleTopology)
+	_, hasZoneSeg := resp.AccessibleTopology.Segments["topology.kubernetes.io/zone"]
+	assert.False(t, hasZoneSeg, "zone segment must be omitted when node has no zone label (CG-1)")
+}
+
+// ER-K8S-BR88942-001 FR-2 NodeGetInfo Scenario (CG-1): zone segment coexists with
+// protocol-connectivity segments (both present in AccessibleTopology).
+func TestNodeGetInfo_ZoneSegment_CoexistsWithProtocolSegments_CG1(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	kubeClient := getBaseClient() // "node1" has zone label topology.kubernetes.io/zone = "zone1"
+
+	localClient := new(gopowerstoremock.Client)
+	// Return a NAS server → NFS topology segment will be emitted alongside the zone segment.
+	localClient.On("GetNASServers", mock.Anything).Return([]gopowerstore.NAS{
+		{NfsServers: []gopowerstore.NFSServerInstance{{IsNFSv4Enabled: true}}},
+	}, nil).Once()
+
+	// Use a fresh fs mock so NetDial can be mocked without touching the Ginkgo global.
+	localFs := new(mocks.FsInterface)
+	conn, _ := net.Dial("udp", "127.0.0.1:80")
+	localFs.On("NetDial", mock.Anything).Return(conn, nil).Once()
+
+	const testIP = "192.168.1.1"
+	ps001 := &array.PowerStoreArray{
+		GlobalID:      "PS-001",
+		Endpoint:      "https://" + testIP + "/api/rest",
+		IP:            testIP, // must be set; GetIP() returns IP, not parsed from Endpoint
+		BlockProtocol: identifiers.NoneTransport,
+		Zone:          "zone1",
+		Client:        localClient,
+	}
+
+	svc := buildZoneNodeSvc("topology.kubernetes.io/zone",
+		map[string]*array.PowerStoreArray{"PS-001": ps001}, kubeClient)
+	svc.Fs = localFs // override to the local fs mock that has NetDial
+
+	resp, err := svc.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+	assert.NotNil(t, resp.AccessibleTopology)
+
+	// Zone segment present.
+	assert.Equal(t, "zone1", resp.AccessibleTopology.Segments["topology.kubernetes.io/zone"],
+		"zone segment must be present alongside NFS topology segment")
+	// NFS connectivity segment also present (key derived from arr.GetIP() = testIP).
+	nfsKey := identifiers.Name + "/" + identifiers.EncodeIPForKubernetes(testIP) + "-nfs"
+	assert.Equal(t, "true", resp.AccessibleTopology.Segments[nfsKey],
+		"NFS topology segment must still be present alongside zone segment")
+}
+
+// TestNFSIPMatchesExportHost exercises the CIDR-aware attachment check (issue #887).
+func TestNFSIPMatchesExportHost(t *testing.T) {
+	tests := []struct {
+		name     string
+		ip       string
+		host     string
+		expected bool
+	}{
+		// Exact match — normal NFS mode (management IP added with /32 mask).
+		{"exact match with dotted-decimal /32", "10.0.0.1", "10.0.0.1/255.255.255.255", true},
+		// Exact match against a bare IP host entry.
+		{"exact match bare IP", "10.0.0.1", "10.0.0.1", true},
+		// Exact IP mismatch.
+		{"exact mismatch", "10.0.0.2", "10.0.0.1/255.255.255.255", false},
+		// NFS auto-select: discovered storage-NIC IP matches /32 entry.
+		{"auto-select discovered IP matches", "10.247.100.5", "10.247.100.5/255.255.255.255", true},
+		// Exclusive-access CIDR (dotted-decimal mask): nodeIP inside range.
+		{"CIDR dotted-decimal contains nodeIP", "10.247.27.52", "10.247.0.0/255.255.0.0", true},
+		// Exclusive-access CIDR: nodeIP outside range.
+		{"CIDR dotted-decimal does not contain nodeIP", "10.248.0.1", "10.247.0.0/255.255.0.0", false},
+		// CIDR prefix-length notation: nodeIP inside range.
+		{"CIDR prefix notation contains nodeIP", "192.168.1.50", "192.168.1.0/24", true},
+		// CIDR prefix-length notation: nodeIP outside range.
+		{"CIDR prefix notation does not contain nodeIP", "192.168.2.1", "192.168.1.0/24", false},
+		// Class-A CIDR covers loopback (127.x.x.x).
+		{"class-A CIDR covers 127.0.0.1", "127.0.0.1", "127.0.0.0/255.0.0.0", true},
+		// Class-A CIDR does not cover 10.x.x.x.
+		{"class-A CIDR does not cover 10.0.0.1", "10.0.0.1", "127.0.0.0/255.0.0.0", false},
+		// Invalid/garbage host entry — must not panic.
+		{"invalid host entry", "10.0.0.1", "not-an-ip", false},
+		// Empty host entry.
+		{"empty host entry", "10.0.0.1", "", false},
+		// Empty candidate IP — must not match anything (issue #887 review: early validation).
+		{"empty IP", "", "10.0.0.1", false},
+		// Bracketed IPv6 single host entry — exact address match (issue #887 review: bracket strip).
+		{"bracketed IPv6 exact host", "2001:db8::1", "[2001:db8::1]/128", true},
+		// Bracketed IPv6 CIDR entry — node IP is within the prefix (issue #887 review: bracket strip).
+		{"bracketed IPv6 CIDR", "2001:db8::10", "[2001:db8::]/64", true},
+		// Bracketed IPv6 CIDR — node IP is outside the prefix.
+		{"bracketed IPv6 CIDR no match", "2001:db8:1::10", "[2001:db8::]/64", false},
+		// Bare IPv6 host entry — exact address match.
+		{"bare IPv6 host match", "2001:db8::1", "[2001:db8::1]", true},
+		// Bare IPv6 host entry — semantic equality with formatting variation.
+		{"bare IPv6 host semantic match with formatting variation", "2001:db8::1", "[2001:0db8::1]", true},
+		// Bare IPv6 host entry — mismatch.
+		{"bare IPv6 host mismatch", "2001:db8::1", "[2001:db8::2]", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := nfsIPMatchesExportHost(tt.ip, tt.host)
+			assert.Equal(t, tt.expected, got, "nfsIPMatchesExportHost(%q, %q)", tt.ip, tt.host)
+		})
+	}
+}
+
+// TestReadNFSAutoSelectDiscoveredIP exercises the metadata-file reader (issue #887).
+func TestReadNFSAutoSelectDiscoveredIP(t *testing.T) {
+	// The metadata file path is stagingPath + ".nfs-autoselect.json" (no trailing slash).
+	t.Run("returns discovered IP when metadata file is valid", func(t *testing.T) {
+		fsMock := new(mocks.FsInterface)
+		meta := nfsAutoSelectMetadata{
+			DiscoveredNodeIP: "10.247.100.5",
+			NasIP:            "10.247.27.113",
+			ExportID:         "export-123",
+			HostsListType:    "RWRootHosts",
+		}
+		data, _ := json.Marshal(meta)
+		fsMock.On("ReadFile", "/staging.nfs-autoselect.json").Return(data, nil)
+
+		got := readNFSAutoSelectDiscoveredIP("/staging", fsMock)
+		assert.Equal(t, "10.247.100.5", got)
+	})
+
+	t.Run("returns empty string when metadata file is absent", func(t *testing.T) {
+		fsMock := new(mocks.FsInterface)
+		fsMock.On("ReadFile", "/staging.nfs-autoselect.json").Return(nil, os.ErrNotExist)
+
+		got := readNFSAutoSelectDiscoveredIP("/staging", fsMock)
+		assert.Equal(t, "", got)
+	})
+
+	t.Run("returns empty string when metadata file is malformed", func(t *testing.T) {
+		fsMock := new(mocks.FsInterface)
+		fsMock.On("ReadFile", "/staging.nfs-autoselect.json").Return([]byte("not-json"), nil)
+
+		got := readNFSAutoSelectDiscoveredIP("/staging", fsMock)
+		assert.Equal(t, "", got)
 	})
 }

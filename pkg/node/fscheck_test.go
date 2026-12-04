@@ -699,13 +699,14 @@ func TestInitFsCheckEventRecorder_Error(t *testing.T) {
 	origFn := newNodeEventRecorder
 	defer func() { newNodeEventRecorder = origFn }()
 
-	newNodeEventRecorder = func(_ string) (record.EventRecorder, error) {
-		return nil, errors.New("k8s unavailable")
+	newNodeEventRecorder = func(_ string) (record.EventRecorder, record.EventBroadcaster, error) {
+		return nil, nil, errors.New("k8s unavailable")
 	}
 
 	// Reset the singleton so the test exercises the init path
 	eventRecorderOnce = sync.Once{}
 	cachedEventRecorder = nil
+	cachedEventBroadcaster = nil
 
 	recorder := initFsCheckEventRecorder("/fake/path")
 	assert.Nil(t, recorder)

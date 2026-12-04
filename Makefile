@@ -1,7 +1,7 @@
 # Copyright © 2026 Dell Inc. or its subsidiaries. All Rights Reserved.
 #
 # Dell Technologies, Dell and other trademarks are trademarks of Dell Inc.
-# or its subsidiaries. Other trademarks may be trademarks of their respective 
+# or its subsidiaries. Other trademarks may be trademarks of their respective
 # owners.
 
 include images.mk
@@ -40,18 +40,11 @@ build-binary:
 mocks:
 	mockery
 
-unit-test: go-code-tester
-	GITHUB_OUTPUT=/dev/null \
-	./go-code-tester 90 "." "" "true" "" "" "./mocks|./v2/core|./tests|./replace"
+unit-test:
+	@bash -c 'eval "$$(cd ../.. && tools/get-project-ci-params.sh csi-powerstore)"; GITHUB_OUTPUT=/dev/null ../../.github/actions/go-code-tester/entrypoint.sh "$$CODE_COVERAGE_TARGET" "." "$$SKIP_LIST" "true" "$$SKIP_TEST" "$$RUN_TEST" "$$EXCLUDE_DIRECTORIES"'
 
 test:
 	cd ./pkg; go test -race -cover -coverprofile=coverage.out ./...
 
 coverage:
 	cd ./pkg; go tool cover -html=coverage.out -o coverage.html
-
-go-code-tester:
-	git clone --depth 1 git@github.com:dell/actions.git temp-repo
-	cp temp-repo/go-code-tester/entrypoint.sh ./go-code-tester
-	chmod +x go-code-tester
-	rm -rf temp-repo

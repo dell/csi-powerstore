@@ -702,6 +702,53 @@ func TestReachableEndPoint(t *testing.T) {
 	}
 }
 
+// TestReachableEndPointClosesConnection verifies that ReachableEndPoint closes
+// the TCP connection after probing, so that repeated calls do not leak file descriptors.
+// Regression test for GitHub Issue #690.
+func TestReachableEndPointClosesConnection(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	assert.NoError(t, err)
+	defer func() { _ = l.Close() }()
+
+	_, port, err := net.SplitHostPort(l.Addr().String())
+	assert.NoError(t, err)
+	endpoint := fmt.Sprintf("127.0.0.1:%s", port)
+
+	const calls = 5
+	closedCh := make(chan struct{}, calls)
+
+	// Accept connections server-side and signal when the client closes each one.
+	go func() {
+		for {
+			conn, acceptErr := l.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				buf := make([]byte, 1)
+				// Read blocks until client closes — EOF means clean client close.
+				_, _ = c.Read(buf)
+				closedCh <- struct{}{}
+			}(conn)
+		}
+	}()
+
+	for i := 0; i < calls; i++ {
+		assert.True(t, identifiers.ReachableEndPoint(endpoint))
+	}
+
+	// Every connection the probe opened must be closed within a short window.
+	timeout := time.After(2 * time.Second)
+	for i := 0; i < calls; i++ {
+		select {
+		case <-closedCh:
+		case <-timeout:
+			t.Fatalf("connection %d was not closed by ReachableEndPoint within 2s (socket leak)", i+1)
+		}
+	}
+}
+
 func TestGetMountFlags(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -817,6 +864,62 @@ func TestGetPowerStoreAPITimeout(t *testing.T) {
 			if actual != tt.expected {
 				t.Errorf("GetTimeout() = %v, want %v", actual, tt.expected)
 			}
+		})
+	}
+}
+
+// ER-K8S-BR88942-001 FR-1: zone-topology-key driver parameter default/override.
+func TestGetZoneTopologyKey(t *testing.T) {
+	tests := []struct {
+		name         string
+		expected     string
+		setupFunc    func()
+		teardownFunc func()
+	}{
+		{
+			name:     "env variable is not set",
+			expected: "topology.kubernetes.io/zone",
+		},
+		{
+			name:         "env variable is set to empty string",
+			expected:     "topology.kubernetes.io/zone",
+			setupFunc:    func() { _ = os.Setenv("X_CSI_POWERSTORE_ZONE_TOPOLOGY_KEY", "") },
+			teardownFunc: func() { _ = os.Unsetenv("X_CSI_POWERSTORE_ZONE_TOPOLOGY_KEY") },
+		},
+		{
+			name:         "env variable is set to a custom key",
+			expected:     "topology.example.com/zone",
+			setupFunc:    func() { _ = os.Setenv("X_CSI_POWERSTORE_ZONE_TOPOLOGY_KEY", "topology.example.com/zone") },
+			teardownFunc: func() { _ = os.Unsetenv("X_CSI_POWERSTORE_ZONE_TOPOLOGY_KEY") },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.setupFunc != nil {
+				tt.setupFunc()
+				defer tt.teardownFunc()
+			}
+			assert.Equal(t, tt.expected, identifiers.GetZoneTopologyKey())
+		})
+	}
+}
+
+// ISSUE-010: an invalid zone-topology-key must fail fast at startup instead of publishing a
+// topology segment that can never match a StorageClass.
+func TestGetZoneTopologyKey_InvalidKeyPanics(t *testing.T) {
+	for _, key := range []string{"zone key with spaces", "-bad.example.com/zone", "a/b/c", "topology.example.com/"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(identifiers.EnvZoneTopologyKey, key)
+			defer func() {
+				r := recover()
+				if !assert.NotNil(t, r, "invalid key %q must panic", key) {
+					return
+				}
+				assert.Contains(t, fmt.Sprint(r), identifiers.EnvZoneTopologyKey)
+				assert.Contains(t, fmt.Sprint(r), key)
+			}()
+			identifiers.GetZoneTopologyKey()
 		})
 	}
 }
@@ -1307,4 +1410,44 @@ func TestGetEligibleNfsAccessibleTopologies_ReviewerScenarios(t *testing.T) {
 			assert.Contains(t, topo.Segments, nfsKey, "Every returned entry must contain the selected-array NFS key")
 		}
 	})
+}
+
+func TestWithZoneIdentity(t *testing.T) {
+	tests := map[string]struct {
+		volumeContext map[string]string
+		fallback      string
+		want          map[string]interface{}
+	}{
+		"zone and system from volume context": {
+			volumeContext: map[string]string{identifiers.KeyZone: "us-east-1a", identifiers.KeyZoneSystemGlobalID: "PS-001"},
+			fallback:      "PS-999",
+			want:          map[string]interface{}{"existing": 1, "zone": "us-east-1a", "system": "PS-001"},
+		},
+		"system falls back to volume handle array": {
+			volumeContext: map[string]string{identifiers.KeyZone: "us-east-1a"},
+			fallback:      "PS-002",
+			want:          map[string]interface{}{"existing": 1, "zone": "us-east-1a", "system": "PS-002"},
+		},
+		"volume without zone identity is untouched": {
+			volumeContext: map[string]string{"other": "x"},
+			fallback:      "PS-002",
+			want:          map[string]interface{}{"existing": 1},
+		},
+		"nil volume context is untouched": {
+			volumeContext: nil,
+			fallback:      "PS-002",
+			want:          map[string]interface{}{"existing": 1},
+		},
+		"empty zone value is untouched": {
+			volumeContext: map[string]string{identifiers.KeyZone: ""},
+			fallback:      "PS-002",
+			want:          map[string]interface{}{"existing": 1},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := identifiers.WithZoneIdentity(map[string]interface{}{"existing": 1}, tt.volumeContext, tt.fallback)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }

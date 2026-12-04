@@ -23,12 +23,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -75,6 +77,24 @@ type Locker struct {
 	defaultArrayLock sync.Mutex
 	arrays           map[string]*PowerStoreArray
 	defaultArray     *PowerStoreArray
+	// lastRejectedZones holds the zone names that were rejected by FG-09 protocol-homogeneity
+	// validation during the most recent UpdateArrays call. Protected by arraysLock. Read by
+	// ZoneAwareReload to emit per-zone Warning K8s events (FR-1-A).
+	lastRejectedZones []string
+}
+
+// LastRejectedZones returns the zone names that were rejected by zone protocol-homogeneity
+// validation during the most recent UpdateArrays call (FG-09, FR-1-A). The returned slice
+// is a copy and safe for the caller to hold after the lock is released.
+func (s *Locker) LastRejectedZones() []string {
+	s.arraysLock.Lock()
+	defer s.arraysLock.Unlock()
+	if len(s.lastRejectedZones) == 0 {
+		return nil
+	}
+	cp := make([]string, len(s.lastRejectedZones))
+	copy(cp, s.lastRejectedZones)
+	return cp
 }
 
 // Get returns a PowerStoreArray associated with the globalID
@@ -126,6 +146,42 @@ func (s *Locker) SetArrays(arrays map[string]*PowerStoreArray) {
 	s.arrays = arrays
 }
 
+// RemoveArray atomically removes the array with the given globalID from the published map; it is
+// a no-op when the globalID is not present. Used by the node hot-reload path to withdraw an array
+// whose host setup failed (SC-14). If the removed array was the default array, the remaining array
+// with the lowest globalID becomes the default (nil when none remain), mirroring the fallback used
+// when the config has no isDefault entry.
+func (s *Locker) RemoveArray(globalID string) {
+	s.arraysLock.Lock()
+	if _, ok := s.arrays[globalID]; !ok {
+		s.arraysLock.Unlock()
+		return
+	}
+	updated := make(map[string]*PowerStoreArray, len(s.arrays)-1)
+	for id, arr := range s.arrays {
+		if id != globalID {
+			updated[id] = arr
+		}
+	}
+	s.arrays = updated
+	s.arraysLock.Unlock()
+
+	s.defaultArrayLock.Lock()
+	defer s.defaultArrayLock.Unlock()
+	if s.defaultArray == nil || s.defaultArray.GlobalID != globalID {
+		return
+	}
+	s.defaultArray = nil
+	if ids := slices.Sorted(maps.Keys(updated)); len(ids) > 0 {
+		s.defaultArray = updated[ids[0]]
+	}
+	log.WithFields(log.Fields{
+		log.FieldComponent: "array",
+		log.FieldOperation: "RemoveArray",
+		log.FieldArrayID:   globalID,
+	}).Warn("removed array was the default array; default reassigned")
+}
+
 // DefaultArray is a getter for default array
 func (s *Locker) DefaultArray() *PowerStoreArray {
 	s.defaultArrayLock.Lock()
@@ -147,20 +203,139 @@ func setIPToArray(matcher map[string]string) {
 	IPToArray = matcher
 }
 
+// extractRawZoneLabels reads the config file and returns a map of globalID → raw zone label as
+// written in the YAML, BEFORE any FG-09 validation stripping. Used to implement last-known-good
+// semantics for rejected zones during hot-reload: if a zone fails validation in the new config,
+// we can distinguish a user-intentional zone removal (Zone="" in raw YAML) from an FG-09-forced
+// stripping (Zone="X" in raw YAML but stripped to "" after validation).
+// Returns nil on any read/parse error (treated as unknown, partial-reload logic skipped).
+func extractRawZoneLabels(f fs.Interface, filePath string) map[string]string {
+	type minimalArray struct {
+		GlobalID string `yaml:"globalID"`
+		Zone     string `yaml:"zone"`
+	}
+	type minimalConfig struct {
+		Arrays []*minimalArray `yaml:"arrays"`
+	}
+	data, err := f.ReadFile(filepath.Clean(filePath))
+	if err != nil {
+		return nil
+	}
+	var cfg minimalConfig
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil
+	}
+	result := make(map[string]string, len(cfg.Arrays))
+	for _, arr := range cfg.Arrays {
+		if arr != nil && arr.GlobalID != "" {
+			result[arr.GlobalID] = arr.Zone
+		}
+	}
+	return result
+}
+
+// restoreRejectedZones replaces, in arrays, every system whose raw (pre-validation) zone in the new
+// config is one of rejectedZones with its complete previous object from prevArrays (FG-09). Systems
+// with no previous object are left as returned by getPowerStoreArrays (unzoned). The IP matcher is
+// re-pointed at the restored endpoint and the returned default array is the restored object when
+// the default system was restored.
+func restoreRejectedZones(arrays, prevArrays map[string]*PowerStoreArray, rawZoneByID map[string]string,
+	rejectedZones []string, matcher map[string]string, defaultArray *PowerStoreArray,
+) *PowerStoreArray {
+	for globalID, newArr := range arrays {
+		rawZone := rawZoneByID[globalID]
+		if rawZone == "" || !slices.Contains(rejectedZones, rawZone) {
+			continue
+		}
+		prevArr, ok := prevArrays[globalID]
+		if !ok {
+			continue
+		}
+		// Publish a copy: later revalidation may unzone it, and the previous object is still
+		// being read by in-flight requests. The copy shares the existing client session.
+		restored := *prevArr
+		arrays[globalID] = &restored
+		if newArr.IP != restored.IP && matcher[newArr.IP] == globalID {
+			delete(matcher, newArr.IP)
+		}
+		if restored.IP != "" {
+			matcher[restored.IP] = globalID
+		}
+		if defaultArray == newArr {
+			defaultArray = &restored
+		}
+		log.WithFields(log.Fields{
+			log.FieldComponent: "array",
+			log.FieldOperation: "UpdateArrays",
+			"globalID":         globalID,
+			"zone":             rawZone,
+			"retained_zone":    prevArr.Zone,
+		}).Warn("FG-09 partial reload: zone validation failed; retaining complete last-known-good configuration for system")
+	}
+	return defaultArray
+}
+
 // UpdateArrays updates array info
-func (s *Locker) UpdateArrays(configPath string, fs fs.Interface, metricsRegistry ...prometheus.Registerer) error {
+func (s *Locker) UpdateArrays(configPath string, f fs.Interface, metricsRegistry ...prometheus.Registerer) error {
 	log.Info("updating array info")
 	var reg prometheus.Registerer
 	if len(metricsRegistry) > 0 {
 		reg = metricsRegistry[0]
 	}
-	arrays, matcher, defaultArray, err := GetPowerStoreArrays(fs, configPath, reg)
+
+	// FG-09 partial hot-reload: snapshot the current arrays and the raw zone labels from the
+	// incoming config before GetPowerStoreArrays strips invalid zones. This lets us restore the
+	// last-known-good zone assignment for systems in rejected zones (FG-09), distinguishing an
+	// FG-09-forced strip (rawZone != "") from a deliberate user removal (rawZone == "").
+	prevArrays := s.Arrays()
+	rawZoneByID := extractRawZoneLabels(f, configPath)
+
+	arrays, matcher, defaultArray, rejectedZones, err := getPowerStoreArrays(f, configPath, reg)
 	if err != nil {
 		return fmt.Errorf("can't get config for arrays: %s", err.Error())
 	}
+
+	// FG-09 partial reload: every system the new config places in a rejected zone retains its
+	// complete last-known-good array object (endpoint, credentials, protocol, zone, ...), not just
+	// its previous zone string, while systems in valid zones update normally. Brand-new systems in
+	// a rejected zone have no last-known-good object and stay unzoned.
+	if len(prevArrays) > 0 && len(rawZoneByID) > 0 && len(rejectedZones) > 0 {
+		defaultArray = restoreRejectedZones(arrays, prevArrays, rawZoneByID, rejectedZones, matcher, defaultArray)
+
+		// Restoring an object returns the system to its previous zone, which can make that zone
+		// mixed-protocol if its other members changed protocol in the new config. Such zones are
+		// isolated (unzoned) as GetPowerStoreArrays would have done, and reported as rejected.
+		for zone, zoneErr := range validateZoneProtocolHomogeneity(arrays) {
+			log.WithFields(log.Fields{
+				log.FieldComponent: "array",
+				log.FieldOperation: "UpdateArrays",
+				"zone":             zone,
+			}).Warnf("FG-09 post-restore revalidation: zone invalid, isolating zone from zone-based provisioning: %v", zoneErr)
+			if !slices.Contains(rejectedZones, zone) {
+				rejectedZones = append(rejectedZones, zone)
+			}
+			for _, arr := range arrays {
+				if arr.Zone == zone {
+					arr.Zone = ""
+				}
+			}
+		}
+	}
+
+	// FR-1-C: log the zone mapping status AFTER the LKG restore loop above so the diagnostic
+	// reflects the actual effective runtime state (including restored zones), not the
+	// pre-restore state that GetPowerStoreArrays returned.
+	logZoneMappingStatus(arrays, rejectedZones)
+
 	s.SetArrays(arrays)
 	setIPToArray(matcher)
 	s.SetDefaultArray(defaultArray)
+
+	// FR-1-A: store rejected zones so ZoneAwareReload can emit per-zone K8s Warning events.
+	s.arraysLock.Lock()
+	s.lastRejectedZones = rejectedZones
+	s.arraysLock.Unlock()
+
 	log.WithFields(log.Fields{
 		log.FieldComponent: "array",
 		log.FieldOperation: "UpdateArrays",
@@ -279,7 +454,7 @@ func (n *NASCooldown) FallbackRetry(nasList []string) string {
 
 // PowerStoreArray is a struct that stores all PowerStore connection information.
 // It stores gopowerstore client that can be directly used to invoke PowerStore API calls.
-// This structure is supposed to be parsed from config and mainly is created by GetPowerStoreArrays function.
+// This structure is supposed to be parsed from config and mainly is created by getPowerStoreArrays function.
 type PowerStoreArray struct {
 	Endpoint      string                    `yaml:"endpoint" json:"endpoint"`
 	GlobalID      string                    `yaml:"globalID" json:"globalID"`
@@ -290,6 +465,11 @@ type PowerStoreArray struct {
 	Insecure      bool                      `yaml:"skipCertificateValidation" json:"skipCertificateValidation"`
 	IsDefault     bool                      `yaml:"isDefault" json:"isDefault"`
 	NfsAcls       string                    `yaml:"nfsAcls" json:"nfsAcls"`
+
+	// Zone identifies the topology zone this array is collocated with. Arrays
+	// sharing a zone value are candidates for zone-based volume provisioning;
+	// an empty value leaves the array unzoned (isolated from zone-based selection).
+	Zone string `yaml:"zone" json:"zone,omitempty"`
 
 	// MetroTopology describes the desired topology of the hosts configured for
 	// metro replication. Accepted values are "Uniform" and "Non-Uniform", with
@@ -434,11 +614,21 @@ func checkDualStack(ips []string) error {
 	return nil
 }
 
-// GetPowerStoreArrays parses config.yaml file, initializes gopowerstore Clients and composes map of arrays for ease of access.
-// It will return array that can be used as default as a second return parameter.
-// If config does not have any array as a default then the first will be returned as a default.
-// metricsRegistry is optional - if provided, array clients will be instrumented for metrics collection.
-func GetPowerStoreArrays(fs fs.Interface, filePath string, metricsRegistry prometheus.Registerer) (map[string]*PowerStoreArray, map[string]string, *PowerStoreArray, error) {
+// GetPowerStoreArrays parses config.yaml file, initializes gopowerstore Clients and composes map
+// of arrays for ease of access. It returns the array map, zone-to-globalID matcher map, and the
+// default array. metricsRegistry is optional (pass nil to skip metrics instrumentation).
+//
+// Deprecated: prefer UpdateArrays (via the Consumer interface) for production use; it handles
+// zone-validation diagnostics, last-known-good restore, and rejected-zone tracking. This exported
+// wrapper is preserved for backwards compatibility of external callers.
+func GetPowerStoreArrays(f fs.Interface, filePath string, metricsRegistry prometheus.Registerer) (map[string]*PowerStoreArray, map[string]string, *PowerStoreArray, error) {
+	arrays, matcher, defaultArray, _, err := getPowerStoreArrays(f, filePath, metricsRegistry)
+	return arrays, matcher, defaultArray, err
+}
+
+// getPowerStoreArrays is the internal implementation of GetPowerStoreArrays that also returns
+// rejected zone names from FG-09 protocol-homogeneity validation. Only UpdateArrays calls this.
+func getPowerStoreArrays(fs fs.Interface, filePath string, metricsRegistry prometheus.Registerer) (map[string]*PowerStoreArray, map[string]string, *PowerStoreArray, []string, error) {
 	type config struct {
 		Arrays []*PowerStoreArray `yaml:"arrays"`
 	}
@@ -446,14 +636,14 @@ func GetPowerStoreArrays(fs fs.Interface, filePath string, metricsRegistry prome
 	data, err := fs.ReadFile(filepath.Clean(filePath))
 	if err != nil {
 		log.Errorf("cannot read file %s : %s", filePath, err.Error())
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	var cfg config
 	err = yaml.Unmarshal(data, &cfg)
 	if err != nil {
 		log.Errorf("cannot unmarshal data: %s", err.Error())
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	arrayMap := make(map[string]*PowerStoreArray)
@@ -462,7 +652,7 @@ func GetPowerStoreArrays(fs fs.Interface, filePath string, metricsRegistry prome
 	foundDefault := false
 
 	if len(cfg.Arrays) == 0 {
-		return arrayMap, mapper, defaultArray, nil
+		return arrayMap, mapper, defaultArray, nil, nil
 	}
 
 	// FR-8.1, FR-9.1: Pre-validate all endpoints before creating any clients.
@@ -475,7 +665,7 @@ func GetPowerStoreArrays(fs fs.Interface, filePath string, metricsRegistry prome
 		}
 		normalized, normErr := NormalizeEndpoint(arr.Endpoint)
 		if normErr != nil {
-			return nil, nil, nil, fmt.Errorf("array %s: %v", arr.GlobalID, normErr)
+			return nil, nil, nil, nil, fmt.Errorf("array %s: %v", arr.GlobalID, normErr)
 		}
 		arr.Endpoint = normalized
 		// GetIPListFromString strips brackets and returns bare address.
@@ -484,21 +674,26 @@ func GetPowerStoreArrays(fs fs.Interface, filePath string, metricsRegistry prome
 		}
 	}
 	if err := checkDualStack(preIPs); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	// Safeguard if user doesn't set any array as default, we just use first one
 	defaultArray = cfg.Arrays[0]
 
 	// Convert to map for convenience and init gopowerstore.Client
+	seenGlobalIDs := make(map[string]bool)
 	for _, array := range cfg.Arrays {
 		array := array
 		if array == nil {
-			return arrayMap, mapper, defaultArray, nil
+			return arrayMap, mapper, defaultArray, nil, nil
 		}
 		if array.GlobalID == "" {
-			return nil, nil, nil, errors.New("no GlobalID field found in config.yaml - update config.yaml according to the documentation")
+			return nil, nil, nil, nil, errors.New("no GlobalID field found in config.yaml - update config.yaml according to the documentation")
 		}
+		if seenGlobalIDs[array.GlobalID] {
+			return nil, nil, nil, nil, fmt.Errorf("duplicate globalID %q found in config.yaml - each array entry must have a unique globalID", array.GlobalID)
+		}
+		seenGlobalIDs[array.GlobalID] = true
 		clientOptions := gopowerstore.NewClientOptions()
 		log.Debugf("PowerStore REST API timeout set to %s", identifiers.PowerstoreRESTApiTimeout)
 		clientOptions.SetDefaultTimeout(identifiers.PowerstoreRESTApiTimeout)
@@ -542,7 +737,7 @@ func GetPowerStoreArrays(fs fs.Interface, filePath string, metricsRegistry prome
 				log.FieldArrayID:   array.GlobalID,
 				log.FieldError:     err.Error(),
 			}).Error("failed to create client for array")
-			return nil, nil, nil, status.Errorf(codes.FailedPrecondition,
+			return nil, nil, nil, nil, status.Errorf(codes.FailedPrecondition,
 				"unable to create PowerStore client: %s", err.Error())
 		}
 		log.WithFields(log.Fields{
@@ -550,7 +745,6 @@ func GetPowerStoreArrays(fs fs.Interface, filePath string, metricsRegistry prome
 			log.FieldOperation: "GetPowerStoreArrays",
 			log.FieldArrayID:   array.GlobalID,
 			"endpoint":         array.Endpoint,
-			"user":             array.Username,
 			"insecure":         array.Insecure,
 		}).Info("successfully authenticated to PowerStore array")
 		c.SetCustomHTTPHeaders(http.Header{
@@ -573,16 +767,16 @@ func GetPowerStoreArrays(fs fs.Interface, filePath string, metricsRegistry prome
 			if len(sub) > 2 {
 				ip = sub[2]
 				if regexp.MustCompile(`^[0-9.]*$`).MatchString(sub[2]) {
-					return nil, nil, nil, fmt.Errorf("can't get ips from endpoint: %s", array.Endpoint)
+					return nil, nil, nil, nil, fmt.Errorf("can't get ips from endpoint: %s", array.Endpoint)
 				}
 			} else {
-				return nil, nil, nil, fmt.Errorf("can't get ips from endpoint: %s", array.Endpoint)
+				return nil, nil, nil, nil, fmt.Errorf("can't get ips from endpoint: %s", array.Endpoint)
 			}
 		} else {
 			ip = ips[0]
 		}
 		array.IP = ip
-		log.Infof("%s,%s,%s,%s,%t,%t,%s,%s", array.Endpoint, array.GlobalID, array.Username, array.NasName, array.Insecure, array.IsDefault, array.BlockProtocol, ip)
+		log.Infof("%s,%s,%s,%t,%t,%s,%s", array.Endpoint, array.GlobalID, array.NasName, array.Insecure, array.IsDefault, array.BlockProtocol, ip)
 		arrayMap[array.GlobalID] = array
 		mapper[ip] = array.GlobalID
 		if array.IsDefault && !foundDefault {
@@ -614,6 +808,26 @@ func GetPowerStoreArrays(fs fs.Interface, filePath string, metricsRegistry prome
 		array.NASCooldownTracker = NewNASCooldown(cooldownPeriod, failureThreshold)
 	}
 
+	// FG-09: a zone-level validation failure must isolate only the offending zone, not abort
+	// startup. Invalid zones are excluded from zone-based provisioning (their member entries
+	// become unzoned) while valid zones and already-unzoned entries proceed normally.
+	// Rejected zone names are returned to the caller so it can: (a) emit K8s Warning events
+	// (FR-1-A), and (b) call logZoneMappingStatus after any LKG restore (FR-1-C).
+	var rejectedZones []string
+	for zone, zoneErr := range validateZoneProtocolHomogeneity(arrayMap) {
+		rejectedZones = append(rejectedZones, zone)
+		log.WithFields(log.Fields{
+			log.FieldComponent: "array",
+			log.FieldOperation: "GetPowerStoreArrays",
+			"zone":             zone,
+		}).Warnf("zone validation failed, isolating zone from zone-based provisioning: %v", zoneErr)
+		for _, arr := range arrayMap {
+			if arr.Zone == zone {
+				arr.Zone = ""
+			}
+		}
+	}
+
 	log.WithFields(log.Fields{
 		log.FieldComponent: "array",
 		log.FieldOperation: "GetPowerStoreArrays",
@@ -621,7 +835,7 @@ func GetPowerStoreArrays(fs fs.Interface, filePath string, metricsRegistry prome
 		"default_array":    defaultArray.GlobalID,
 	}).Info("array initialization completed")
 
-	return arrayMap, mapper, defaultArray, nil
+	return arrayMap, mapper, defaultArray, rejectedZones, nil
 }
 
 // VolumeHandle represents the components of a unique csi-powerstore volume identifier and any remote
@@ -724,6 +938,10 @@ func ParseVolumeID(ctx context.Context, volumeHandleRaw string,
 			}
 		}
 	} else {
+		if len(localVolumeHandle) < 3 {
+			return volumeHandle, status.Error(codes.InvalidArgument, "malformed volume id")
+		}
+
 		if ips := identifiers.GetIPListFromString(localVolumeHandle[1]); ips != nil {
 			// Legacy support where IP is used in the volume name in place of a PowerStore Global ID.
 			volumeHandle.LocalArrayGlobalID = IPToArray[ips[0]]
@@ -737,6 +955,10 @@ func ParseVolumeID(ctx context.Context, volumeHandleRaw string,
 	if len(volumeHandles) > 1 {
 		remoteVolumeHandle := strings.Split(volumeHandles[1], "/")
 		log.WithContext(ctx).Debugf("ParseVolumeID: remote volume handle: %s", remoteVolumeHandle)
+
+		if len(remoteVolumeHandle) < 2 {
+			return volumeHandle, status.Error(codes.InvalidArgument, "malformed volume id")
+		}
 
 		volumeHandle.RemoteUUID = remoteVolumeHandle[0]
 		volumeHandle.RemoteArrayGlobalID = remoteVolumeHandle[1]
@@ -923,4 +1145,58 @@ func (v *VolumeHandle) ToString() string {
 		return fmt.Sprintf("%s/%s/%s", v.LocalUUID, v.LocalArrayGlobalID, v.Protocol)
 	}
 	return fmt.Sprintf("%s/%s/%s:%s/%s", v.LocalUUID, v.LocalArrayGlobalID, v.Protocol, v.RemoteUUID, v.RemoteArrayGlobalID)
+}
+
+// logZoneMappingStatus logs the resolved zone-to-system mapping (Q18, NFR-4): each zone's member
+// globalIDs, unzoned entry globalIDs, and the names of zones rejected by validation. Only
+// globalIDs and zone names are logged, never credential fields (CG-SECRETS).
+func logZoneMappingStatus(arrayMap map[string]*PowerStoreArray, rejectedZones []string) {
+	zoneMembers := make(map[string][]string)
+	var unzoned []string
+	for _, arr := range arrayMap {
+		if arr.Zone == "" {
+			unzoned = append(unzoned, arr.GlobalID)
+			continue
+		}
+		zoneMembers[arr.Zone] = append(zoneMembers[arr.Zone], arr.GlobalID)
+	}
+	sort.Strings(unzoned)
+	for zone := range zoneMembers {
+		sort.Strings(zoneMembers[zone])
+	}
+	sort.Strings(rejectedZones)
+
+	log.WithFields(log.Fields{
+		log.FieldComponent: "array",
+		log.FieldOperation: "GetPowerStoreArrays",
+		"zones":            zoneMembers,
+		"unzoned_entries":  unzoned,
+		"rejected_zones":   rejectedZones,
+	}).Info("resolved zone-to-system mapping")
+}
+
+// validateZoneProtocolHomogeneity ensures every zoned array entry shares the same BlockProtocol
+// as its zone peers. Unzoned entries (empty Zone) are not subject to this check. Returns a map of
+// invalid zone name to the error describing the protocol conflict found in that zone; zones not
+// present in the returned map are homogeneous (or unzoned) and require no action.
+func validateZoneProtocolHomogeneity(arrayMap map[string]*PowerStoreArray) map[string]error {
+	zoneProtocols := make(map[string]identifiers.TransportType)
+	invalidZones := make(map[string]error)
+	for _, arr := range arrayMap {
+		if arr.Zone == "" {
+			continue
+		}
+		if _, alreadyInvalid := invalidZones[arr.Zone]; alreadyInvalid {
+			continue
+		}
+		if existing, ok := zoneProtocols[arr.Zone]; ok {
+			if existing != arr.BlockProtocol {
+				invalidZones[arr.Zone] = fmt.Errorf("zone %q has mixed block protocols (%s and %s); all systems in a zone must use the same protocol",
+					arr.Zone, existing, arr.BlockProtocol)
+			}
+			continue
+		}
+		zoneProtocols[arr.Zone] = arr.BlockProtocol
+	}
+	return invalidZones
 }

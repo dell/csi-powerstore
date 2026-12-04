@@ -64,6 +64,7 @@ type SCSIStager struct {
 	iscsiConnector ISCSIConnector
 	nvmeConnector  NVMEConnector
 	fcConnector    FcConnector
+	eventRecorder  record.EventRecorder
 }
 
 // Stage stages volume by connecting it through either FC or iSCSI and creating bind mount to staging path
@@ -156,6 +157,32 @@ func (s *SCSIStager) Stage(ctx context.Context, req *csi.NodeStageVolumeRequest,
 	}
 
 	logFields["DevicePath"] = devicePath
+
+	mountCapability := req.GetVolumeCapability().GetMount()
+	if mountCapability != nil && strings.EqualFold(mountCapability.GetFsType(), "xfs") {
+		existingFilesystem, err := fs.GetUtil().GetDiskFormat(ctx, devicePath)
+		if err != nil {
+			return nil, status.Errorf(
+				codes.Internal,
+				"could not determine filesystem for volume %s: %v",
+				id,
+				err,
+			)
+		}
+		if strings.EqualFold(existingFilesystem, "xfs") {
+			if err := validatePowerStoreExistingXFS(
+				ctx,
+				fs.GetUtil(),
+				s.eventRecorder,
+				req.GetVolumeContext(),
+				devicePath,
+				existingFilesystem,
+				id,
+			); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	log.WithContext(ctx).WithOperation("NodeStageVolume").Info("start staging")
 	if _, err := fs.MkFileIdempotent(stagingPath); err != nil {
