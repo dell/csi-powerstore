@@ -23,10 +23,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dell/csi-powerstore/v2/pkg/array"
@@ -67,10 +69,12 @@ type Service struct {
 	csiext.UnimplementedReplicationServer
 	Fs fs.Interface
 
-	externalAccess  string
-	exclusiveAccess bool
-	nfsAutoSelect   bool
-	nfsAcls         string
+	externalAccess      string
+	exclusiveAccess     bool
+	nfsAutoSelect       bool
+	nfsAcls             string
+	zoneTopologyKey     string
+	zoneConfigActivated atomic.Bool
 
 	array.Locker
 
@@ -84,6 +88,10 @@ type Service struct {
 	// EventRecorder emits Kubernetes events for metro restore milestones
 	EventRecorder    record.EventRecorder
 	EventBroadcaster record.EventBroadcaster
+
+	// ZonePoolMgr manages per-zone pools of PowerStore systems and their
+	// capacity caches for FR-3 multi-system zone pool selection.
+	ZonePoolMgr *ZonePoolManager
 }
 
 // maxVolumesSizeForArray -  store the maxVolumesSizeForArray
@@ -95,6 +103,7 @@ var (
 	unpublishVolumeFunc                      = unpublishVolume
 	checkMetroStateFunc                      = array.CheckMetroState
 	createOrUpdateJournalEntryFunc           = array.CreateOrUpdateJournalEntry
+	cancelJournalEntriesFunc                 = array.CancelPendingJournalEntries
 	selectMetroArrayForCloneFunc             = selectMetroArrayForClone
 	isMetroFracturedFunc                     = array.IsMetroFractured
 	checkMetroFractureForSnapshotRestoreFunc = checkMetroFractureForSnapshotRestore
@@ -116,6 +125,8 @@ func (s *Service) Init() error {
 	if nat, ok := csictx.LookupEnv(ctx, identifiers.EnvExternalAccess); ok {
 		s.externalAccess = nat
 	}
+
+	s.zoneTopologyKey = identifiers.GetZoneTopologyKey()
 
 	if exclusive, ok := csictx.LookupEnv(ctx, identifiers.EnvExclusiveAccess); ok {
 		// Only enable exclusive access if external access is configured
@@ -187,12 +198,24 @@ func (s *Service) Init() error {
 		s.EventBroadcaster = eventBroadcaster
 	}
 
+	s.emitInsecureTLSEvents()
+	s.emitZoneActivationEventIfNeeded()
+
 	return nil
 }
 
 // Shutdown cleans up resources when the service is stopping.
-// It stops the event broadcaster if it was initialized.
+// It stops the zone pool manager, waits for PVC events still being prepared in the background to
+// reach the recorder, and then stops the event broadcaster if it was initialized.
+// The PVC event wait is bounded by pvcEventsShutdownTimeout to prevent an indefinitely blocked
+// goroutine (e.g. a hanging Kubernetes API call) from stalling the entire shutdown sequence.
 func (s *Service) Shutdown() {
+	if s.ZonePoolMgr != nil {
+		s.ZonePoolMgr.Stop()
+	}
+	if !pvcEventsInFlight.waitWithDeadline(pvcEventsShutdownTimeout) {
+		log.Warn("shutdown: timed out waiting for in-flight PVC events; some events may be lost")
+	}
 	if s.EventBroadcaster != nil {
 		s.EventBroadcaster.Shutdown()
 	}
@@ -225,6 +248,9 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 	}).Info("starting volume creation")
 	startTime := time.Now()
 	params := req.GetParameters()
+	if err := identifiers.ValidateXFSFormatVersion(params[identifiers.KeyXFSFormatVersion]); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 
 	if mutableParams := req.GetMutableParameters(); mutableParams != nil {
 		if err := validateMutableParamKeys(mutableParams); err != nil {
@@ -236,18 +262,74 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 	arrayID, arrayIDSpecified := params[identifiers.KeyArrayID]
 
 	var arr *array.PowerStoreArray
+	var zoneSel *SelectionResult
 	// If no ArrayID was provided in storage class we just use default array
 	if !arrayIDSpecified {
 		if _, ok := params["arrayIP"]; ok {
 			return nil, status.Error(codes.Internal, "Array IP's been provided, however it is not supported in "+
 				"current version. Configure you storage classes according to the documentation")
 		}
-		arr = s.DefaultArray()
+		// FR-2 / CG-1: when zone config is active and no explicit arrayID, route by the zone
+		// topology extracted from AccessibilityRequirements (dedicated-system provisioning).
+		// For pooled zones (FR-3), selectArrayByZone delegates to ZonePoolManager for
+		// capacity-based selection. arrayID-specified SCs (e.g. Metro) bypass zone routing entirely (FG-01).
+		//
+		// AC-008 backward compat: if zone config is active but this particular request carries
+		// no zone topology (e.g. a pre-existing unzoned StorageClass that has no allowedTopologies
+		// and was created before zone config was activated), fall through to the default array so
+		// that the request is handled identically to the unzoned case. Zone routing only fires
+		// when the request actually contains zone topology in AccessibilityRequirements.
+		if s.isZoneConfigActive() && s.hasZoneTopologyInRequest(req.AccessibilityRequirements) {
+			zone, zoneErr := s.extractZoneFromAccessibilityRequirements(req.AccessibilityRequirements)
+			if zoneErr != nil {
+				return nil, zoneErr
+			}
+			sizeBytes := effectiveRequestedBytes(req.GetCapacityRange(), s.isAutoRoundOffFsSizeEnabled && isNFSRequest(req))
+			zoneArr, sel, selectErr := s.selectArrayByZoneDetailed(zone, sizeBytes, extractNodeConnectivity(req))
+			if selectErr != nil {
+				s.reportZoneSelectionFailure(ctx, params, selectErr)
+				return nil, selectErr
+			}
+			arr = zoneArr
+			zoneSel = sel
+		} else {
+			arr = s.DefaultArray()
+		}
 	} else {
 		var ok bool
 		arr, ok = s.Arrays()[arrayID]
 		if !ok {
 			return nil, status.Errorf(codes.Internal, "can't find array with provided id %s", arrayID)
+		}
+		// Q3 / FG-01: a StorageClass that sets BOTH arrayID AND allowedTopologies on the zone key
+		// is a mutually-exclusive configuration error. The conflict is decided from the
+		// StorageClass itself, because node-derived zone segments appear in AccessibilityRequirements
+		// for every request once nodes publish the zone key. arrayID-only StorageClasses (including
+		// Metro) are unaffected and route directly to the specified system (ER §3.6 rows 4 and 7).
+		if s.isZoneConfigActive() {
+			scHasZoneTopology, scErr := s.storageClassHasZoneTopology(ctx, params)
+			if scErr != nil {
+				// The StorageClass lookup failed, so the conflict cannot be ruled out; ask the caller
+				// to retry instead of routing to the specified system.
+				return nil, status.Errorf(codes.Unavailable,
+					"unable to verify that StorageClass parameter %q does not conflict with zone-pool allowedTopologies: %v",
+					identifiers.KeyArrayID, scErr)
+			}
+			if scHasZoneTopology {
+				return nil, status.Errorf(codes.InvalidArgument,
+					"StorageClass parameter %q is mutually exclusive with zone-pool allowedTopologies "+
+						"on key %q; remove arrayID from the StorageClass to use zone-pool selection, "+
+						"or remove the zone-topology allowedTopologies to route directly to the specified system (Q3, FG-01)",
+					identifiers.KeyArrayID, s.zoneTopologyKey)
+			}
+			if s.hasZoneTopologyInRequest(req.AccessibilityRequirements) {
+				log.WithContext(ctx).WithFields(log.Fields{
+					log.FieldComponent:  "controller",
+					log.FieldOperation:  "CreateVolume",
+					"arrayID":           arrayID,
+					"zone_topology_key": s.zoneTopologyKey,
+				}).Debug("arrayID specified — node-derived zone topology is ignored; routing directly to specified system (FG-01)")
+			}
 		}
 	}
 
@@ -281,8 +363,18 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 		}
 	}
 
-	// Prevent user from creating an NFS volume with incorrect topology(e.g. iscsi, nvme). At least one entry for nfs should be present in the topology, otherwise return an error
-	if useNFS && req.AccessibilityRequirements != nil {
+	// Prevent user from creating an NFS volume with incorrect topology(e.g. iscsi, nvme). At least one entry for nfs should be present in the topology, otherwise return an error.
+	// Skip this check when zone-pool selection was used (zoneSel != nil): a zone-pool StorageClass
+	// uses only the zone topology key in allowedTopologies — it never carries the per-array-IP NFS
+	// topology segment that HasRequiredTopology looks for. Running the check here would therefore
+	// always fail for zone-pool SCs even when the selected array is fully NFS-capable (FG-01/FR-3).
+	// NFS capability for pooled provisioning is instead enforced during selection: for NFS requests
+	// extractNodeConnectivity collects the node's per-array "-nfs" topology segments and
+	// SelectSystemDetailed excludes pool members the node has no NFS label for. FG-09 homogeneity
+	// validation does NOT imply NFS capability (it compares block protocols only and never reads
+	// NAS configuration). When the request carries no NFS segments at all, the NAS guard below
+	// still rejects a selected system that has no resolvable NAS server.
+	if useNFS && req.AccessibilityRequirements != nil && zoneSel == nil {
 		if ok := identifiers.HasRequiredTopology(req.AccessibilityRequirements.Preferred, arr.GetIP(), "nfs"); !ok {
 			// if not in preferred, try requisite next
 			if ok := identifiers.HasRequiredTopology(req.AccessibilityRequirements.Requisite, arr.GetIP(), "nfs"); !ok {
@@ -324,6 +416,16 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 			selectedNasName = arr.GetNasName()
 		}
 
+		// Zone-pool selection does not read NAS configuration. A new filesystem (not a clone or
+		// snapshot restore, which operate on the source filesystem) needs a NAS server on the
+		// selected system; fail with a clear error instead of an opaque GetNASByName("") failure.
+		if zoneSel != nil && selectedNasName == "" && req.GetVolumeContentSource() == nil {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"zone %q selected system %s for an NFS volume, but it has no NAS server configured "+
+					"(set nasName on the array entry or in the StorageClass)",
+				zoneSel.Zone, arr.GetGlobalID())
+		}
+
 		creator = &NfsCreator{
 			nasName:       selectedNasName,
 			nfsAutoSelect: s.nfsAutoSelect,
@@ -347,9 +449,18 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 		log.FieldArrayID:    arr.Endpoint,
 	}).Info("protocol selected")
 
+	// Determine the topology for the volume response.
 	var topology []*csi.Topology
 	if req.AccessibilityRequirements != nil {
 		topology = req.AccessibilityRequirements.Preferred
+	}
+	// FG-02: when zone-pool routing selected the array (not an explicit arrayID), narrow the
+	// AccessibleTopology to the single zone of the chosen system. Kubernetes uses this to build
+	// a NodeAffinity rule on the PV that restricts future scheduling to the same zone.
+	// Gate on zoneSel != nil (zone routing occurred) rather than arr.Zone != "" to avoid
+	// narrowing topology for legacy requests that fell back to a zoned DefaultArray (FR-2-B).
+	if zoneSel != nil && s.zoneTopologyKey != "" {
+		topology = s.buildSingleZoneTopology(arr)
 	}
 
 	if err := creator.CheckName(ctx, req.GetName()); err != nil {
@@ -359,6 +470,17 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 	sizeInBytes, err := creator.CheckSize(ctx, req.GetCapacityRange(), s.isAutoRoundOffFsSizeEnabled)
 	if err != nil {
 		return nil, err
+	}
+
+	// ER-K8S-BR47246-001: PowerStore volume-import copy-offload path.
+	// Engaged when the PVC carries the import.storage.dell.com/volumeName
+	// annotation (read from the PVC object and forwarded into
+	// req.Parameters by the CreateVolume interceptor) or the StorageClass
+	// is import-enabled. Standard provisioning is unaffected when neither
+	// is set — see handleImportRequest for the full gate / consistency /
+	// clone flow.
+	if resp, handled, err := s.handleImportRequest(ctx, req, arr, protocol, sizeInBytes, req.GetCapacityRange().GetLimitBytes(), topology, zoneSel); handled {
+		return resp, err
 	}
 
 	replicationEnabled := params[s.WithRP(KeyReplicationEnabled)]
@@ -391,8 +513,55 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 					log.WithContext(ctx).Errorf("Volume source: %s not found", volumeSource.VolumeId)
 					return nil, status.Error(codes.NotFound, parseVolErr.Error())
 				}
+				return nil, parseVolErr
 			}
 			volumeSource.VolumeId = volumeHandle.LocalUUID
+
+			// FR-3 zone-aware clone routing (Q14): when no explicit arrayID is set in the
+			// StorageClass, route the clone to the source volume's system instead of the
+			// zone-pool-selected or default array.
+			// This gate fires for both zone-pool and DefaultArray paths
+			// (arrayIDSpecified == false in both); it does NOT require zoneSel != nil, so it also
+			// applies to non-zoned multi-array deployments. That is a deliberate change from the
+			// previous behaviour, which always used DefaultArray() and sent the source volume's ID
+			// to an array that does not hold it. PowerStore clones are physically bound to the
+			// source array, so the source array is the only array the clone can be created on.
+			if !arrayIDSpecified && !volumeHandle.IsMetro() {
+				sourceArrayID := volumeHandle.LocalArrayGlobalID
+				sourceArr, ok := s.Arrays()[sourceArrayID]
+				if !ok {
+					return nil, status.Errorf(codes.NotFound,
+						"clone source volume's array %q is not configured", sourceArrayID)
+				}
+				// When zone-pool selection is active and the source volume is on an array
+				// in a different zone than the scheduler-selected zone, the resulting PV
+				// would carry the source zone's NodeAffinity while the pod was already
+				// scheduled in the requested zone — the PV would be permanently
+				// unschedulable. Fail fast with a clear error (ER Non-Goal 1: zone boundary
+				// is intentionally hard; ER FG-02: AccessibleTopology must reflect the
+				// selected zone).
+				if zoneSel != nil && sourceArr.Zone != "" && sourceArr.Zone != zoneSel.Zone {
+					return nil, status.Errorf(codes.InvalidArgument,
+						"zone-aware clone routing: source volume is on array %q in zone %q, "+
+							"but provisioning was selected for zone %q; "+
+							"cross-zone clones are not supported (ER Non-Goal 1)",
+						sourceArrayID, sourceArr.Zone, zoneSel.Zone)
+				}
+				arr = sourceArr
+				log.WithContext(ctx).WithFields(log.Fields{
+					log.FieldComponent:  "controller",
+					log.FieldOperation:  "CreateVolume",
+					log.FieldVolumeName: req.GetName(),
+					log.FieldArrayID:    sourceArrayID,
+				}).Info("zone-aware clone routing: using source volume's array")
+
+				// Recompute topology since arr changed to the source volume's
+				// array, which may be in a different zone.
+				if arr.Zone != "" && s.zoneTopologyKey != "" {
+					topology = s.buildSingleZoneTopology(arr)
+				}
+			}
+
 			if volumeHandle.IsMetro() {
 
 				var remoteSystemName string
@@ -429,12 +598,56 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 					log.WithContext(ctx).Errorf("Snapshot source: %s not found", snapshotSource.SnapshotId)
 					return nil, status.Error(codes.NotFound, parseVolErr.Error())
 				}
+				return nil, parseVolErr
 			}
 			snapshotSource.SnapshotId = volumeHandle.LocalUUID
 			// Store the parsed snapshot ID for logging consistency
 			snapshotSourceID = volumeHandle.LocalUUID
 			// Store the snapshot's array ID for metro validation later
 			snapshotArrayID = volumeHandle.LocalArrayGlobalID
+
+			// FR-3-D zone-aware snapshot routing: when no explicit arrayID is specified
+			// in the StorageClass and the snapshot is not a Metro snapshot, route the
+			// restore to the snapshot's source array. Snapshots are local to a single
+			// array on PowerStore, so the new volume must be created on the same array
+			// regardless of which array zone-pool selection chose. This gate fires for
+			// both zone-pool and DefaultArray paths (arrayIDSpecified == false in both);
+			// it does NOT require zoneSel != nil, so it also applies to non-zoned
+			// multi-array deployments (a deliberate change from always using DefaultArray()).
+			// Mirrors the clone routing at the volumeSource path above.
+			if !arrayIDSpecified && !volumeHandle.IsMetro() {
+				sourceArr, ok := s.Arrays()[snapshotArrayID]
+				if !ok {
+					return nil, status.Errorf(codes.NotFound,
+						"snapshot source array %q is not configured", snapshotArrayID)
+				}
+				// When zone-pool selection is active and the snapshot's source array is
+				// in a different zone than the scheduler-selected zone, the resulting PV
+				// would carry the source zone's NodeAffinity while the pod was already
+				// scheduled in the requested zone — the PV would be permanently
+				// unschedulable. Fail fast with a clear error (ER Non-Goal 1: zone boundary
+				// is intentionally hard; ER FG-02: AccessibleTopology must reflect the
+				// selected zone).
+				if zoneSel != nil && sourceArr.Zone != "" && sourceArr.Zone != zoneSel.Zone {
+					return nil, status.Errorf(codes.InvalidArgument,
+						"zone-aware snapshot routing: snapshot source is on array %q in zone %q, "+
+							"but provisioning was selected for zone %q; "+
+							"cross-zone snapshot restores are not supported (ER Non-Goal 1)",
+						snapshotArrayID, sourceArr.Zone, zoneSel.Zone)
+				}
+				arr = sourceArr
+				log.WithContext(ctx).WithFields(log.Fields{
+					log.FieldComponent:  "controller",
+					log.FieldOperation:  "CreateVolume",
+					log.FieldVolumeName: req.GetName(),
+					log.FieldArrayID:    snapshotArrayID,
+				}).Info("zone-aware snapshot routing: using snapshot source array")
+
+				// Recompute topology since arr changed to the snapshot's source array.
+				if arr.Zone != "" && s.zoneTopologyKey != "" {
+					topology = s.buildSingleZoneTopology(arr)
+				}
+			}
 
 			// Check metro prerequisites before creating volume from snapshot
 			if replicationEnabled == "true" && repMode == identifiers.MetroMode {
@@ -501,6 +714,14 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 		}
 		if err != nil {
 			log.WithContext(ctx).Warnf("Failed to create volume: %s from content source: %s", req.GetName(), err.Error())
+			// NFR-2 / FR-3-D: refresh the failed system's capacity cache for clone/snapshot
+			// failures so subsequent zone-pool requests in the same zone can select a different
+			// system (mirrors the same pattern used in the normal Create path).
+			// Gate on zoneSel != nil so we only refresh when zone routing actually selected arr;
+			// for arrayID-specified or DefaultArray fallback requests there is no zone pool to update.
+			if zoneSel != nil && s.ZonePoolMgr != nil {
+				s.ZonePoolMgr.RefreshSystemCapacity(ctx, arr.GetGlobalID())
+			}
 			resp, err := creator.CheckIfAlreadyExists(ctx, req.GetName(), sizeInBytes, arr.GetClient())
 			if err != nil {
 				return nil, err
@@ -525,6 +746,21 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 				} else {
 					topology = identifiers.GetNfsTopology(arr.GetIP())
 				}
+				// FG-02: re-apply single-zone zone+NFS topology for zone-pool provisioned NFS
+				// clone/snapshot volumes (ER §2.2 FG-02). Mirrors the combined zone+NFS topology
+				// built in the main CreateVolume path so that the PV NodeAffinity enforces both
+				// zone locality and NFS-capable node selection.
+				// Gate on zoneSel != nil (zone routing occurred) to avoid affecting legacy requests
+				// that fell back to a zoned DefaultArray (FR-2-B backward-compat).
+				if zoneSel != nil && s.zoneTopologyKey != "" {
+					safeIP := identifiers.EncodeIPForKubernetes(arr.GetIP())
+					topology = []*csi.Topology{{
+						Segments: map[string]string{
+							s.zoneTopologyKey:                        arr.Zone,
+							identifiers.Name + "/" + safeIP + "-nfs": "true",
+						},
+					}}
+				}
 				log.WithContext(ctx).WithFields(log.Fields{
 					log.FieldComponent:  "controller",
 					log.FieldOperation:  "CreateVolume",
@@ -532,7 +768,20 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 					log.FieldVolumeName: req.GetName(),
 				}).Info("modified topology to NFS")
 			}
+			// FG-02, NG-1: add zone identity to VolumeContext for clone/snapshot volumes so that
+			// ControllerPublishVolume can enforce defense-in-depth zone affinity checks.
+			// Gate on zoneSel != nil to avoid adding zone context when a zoned DefaultArray was used (FR-2-B).
+			if zoneSel != nil && s.zoneTopologyKey != "" {
+				if volResp.VolumeContext == nil {
+					volResp.VolumeContext = make(map[string]string)
+				}
+				volResp.VolumeContext[identifiers.KeyZone] = arr.Zone
+				volResp.VolumeContext[identifiers.KeyZoneSystemGlobalID] = arr.GetGlobalID()
+			}
 			volResp.AccessibleTopology = topology
+			if zoneSel != nil && zoneSel.Array == arr {
+				s.reportZoneSelection(ctx, params, zoneSel)
+			}
 			return &csi.CreateVolumeResponse{
 				Volume: volResp,
 			}, nil
@@ -745,9 +994,41 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 		resp, createError := creator.Create(ctx, req, sizeInBytes, arr.GetClient())
 		if createError != nil {
 			createError = formatCreateVolumeError(createError, arr.Endpoint)
+			// If the creation failed because the sync replication session is not paused,
+			// enrich the error with the VG identity and actionable repctl guidance.
+			if apiError, ok := createError.(gopowerstore.APIError); ok && apiError.SyncReplicationSessionNotPaused() {
+				if sc, ok := creator.(*SCSICreator); ok && sc.vg != nil {
+					createError = status.Errorf(codes.FailedPrecondition,
+						"cannot provision volume %q into volume group %q (array VG ID: %s): "+
+							"sync replication session is not paused. "+
+							"To resolve: (1) find the Kubernetes ReplicationGroup — "+
+							"kubectl get rg -o json | grep -B5 \"%s\" "+
+							"(2) suspend replication: repctl --rg <rg-name> exec -a suspend "+
+							"(3) retry provisioning, then resume: repctl --rg <rg-name> exec -a resume",
+						req.GetName(), sc.vg.Name, sc.vg.ID, sc.vg.ID)
+				} else {
+					// VG context is not available (e.g. creator is not SCSICreator or vg was not set);
+					// still return FailedPrecondition so the caller gets the correct gRPC code.
+					createError = status.Errorf(codes.FailedPrecondition,
+						"cannot provision volume %q: sync replication session is not paused. "+
+							"Suspend the replication session and retry provisioning.",
+						req.GetName())
+				}
+			}
 			log.WithContext(ctx).Warnf("create volume for %s failed: '%s'", req.GetName(), createError.Error())
+
+			// NFR-2: On provisioning failure with zone-pool selection, refresh the
+			// failed system's capacity cache so subsequent requests in the same zone
+			// can select a different system. Gate on zoneSel != nil (FR-2-B).
+			if zoneSel != nil && s.ZonePoolMgr != nil {
+				s.ZonePoolMgr.RefreshSystemCapacity(ctx, arr.GetGlobalID())
+			}
+
 			if useNFS {
 				arr.NASCooldownTracker.MarkFailure(selectedNasName)
+				if status.Code(createError) == codes.FailedPrecondition {
+					return nil, createError
+				}
 				return nil, status.Error(codes.ResourceExhausted, createError.Error())
 			}
 			return nil, createError
@@ -939,6 +1220,15 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 	volumeResponse.VolumeContext[identifiers.KeyArrayVolumeName] = req.Name
 	volumeResponse.VolumeContext[identifiers.KeyProtocol] = protocol
 	volumeResponse.VolumeContext[identifiers.KeyServiceTag] = serviceTag
+	// FG-02, NG-1: record zone and system identity when zone-pool routing was used, so that:
+	//   - ControllerPublishVolume can enforce defense-in-depth zone affinity.
+	//   - PV attributes provide traceability back to the provisioning zone.
+	// Gate on zoneSel != nil (zone routing occurred) to avoid adding zone context for
+	// legacy requests that fell back to a zoned DefaultArray (FR-2-B backward-compat).
+	if zoneSel != nil && s.zoneTopologyKey != "" {
+		volumeResponse.VolumeContext[identifiers.KeyZone] = arr.Zone
+		volumeResponse.VolumeContext[identifiers.KeyZoneSystemGlobalID] = arr.GetGlobalID()
+	}
 
 	// For all Metro volumes, update the remoteSystem parameter to reflect the actual remote system
 	// This ensures the parameter always matches the authoritative remote system object
@@ -962,6 +1252,23 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 		} else {
 			topology = identifiers.GetNfsTopology(arr.GetIP())
 		}
+		// FG-02: re-apply single-zone topology for zone-pool provisioned NFS volumes.
+		// GetEligibleNfsAccessibleTopologies may expand to a multi-zone preferred list from the
+		// original AccessibilityRequirements; for zone-pool provisioned volumes narrow it back to
+		// the single selected zone so the PV NodeAffinity enforces zone locality (ER §2.2 FG-02).
+		// IMPORTANT: do NOT use buildSingleZoneTopology here — it only carries the zone key and
+		// would drop the NFS key, allowing pods to be scheduled on non-NFS nodes in that zone.
+		// Instead build a combined entry that carries both the zone key (zone locality) and the
+		// NFS key (NFS-capable node selection).
+		if zoneSel != nil && s.zoneTopologyKey != "" {
+			safeIP := identifiers.EncodeIPForKubernetes(arr.GetIP())
+			topology = []*csi.Topology{{
+				Segments: map[string]string{
+					s.zoneTopologyKey:                        arr.Zone,
+					identifiers.Name + "/" + safeIP + "-nfs": "true",
+				},
+			}}
+		}
 		log.WithContext(ctx).WithFields(log.Fields{
 			log.FieldComponent:  "controller",
 			log.FieldOperation:  "CreateVolume",
@@ -980,6 +1287,9 @@ func (s *Service) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 		log.FieldVolumeName: req.GetName(),
 		log.FieldDurationMs: time.Since(startTime).Milliseconds(),
 	}).Info("volume creation completed")
+	if zoneSel != nil {
+		s.reportZoneSelection(ctx, params, zoneSel)
+	}
 	return &csi.CreateVolumeResponse{
 		Volume: volumeResponse,
 	}, nil
@@ -1114,6 +1424,22 @@ func (s *Service) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest
 		log.FieldProtocol:  protocol,
 		log.FieldArrayID:   arr.Endpoint,
 	}).Info("volume info resolved")
+
+	// NFR-4, FG-21: DeleteVolume is a provisioning operation; record the zone/system it acts on
+	// in the same audit format CreateVolume uses. FR-4-B: prefer the provisioning-time zone
+	// identity from the PV's VolumeAttributes over the current runtime config (arr.Zone), so
+	// the audit entry remains stable even if the system was re-zoned or de-zoned after the
+	// volume was provisioned. Gracefully degrade to arr.Zone / arrayID on lookup failure.
+	auditZone, auditSystem := arr.Zone, arrayID
+	if pvZone, pvSystem, ok := k8sutils.GetPVZoneIdentity(ctx, req.GetVolumeId(), identifiers.Name); ok {
+		auditZone = pvZone
+		if pvSystem != "" {
+			auditSystem = pvSystem
+		}
+	}
+	if auditZone != "" {
+		auditZoneDecision("DeleteVolume", id, auditZone, auditSystem, []string{auditSystem}, "volume resident on system", OutcomeSelected)
+	}
 
 	switch protocol {
 	case "nfs":
@@ -1300,7 +1626,15 @@ func (s *Service) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest
 	}
 }
 
-func deleteISCSIVolume(ctx context.Context, _ array.VolumeHandle, arr *array.PowerStoreArray, id string) error {
+// isReplicationDestinationError returns true if the API error indicates that the operation
+// failed because the volume group is a replication destination.
+func isReplicationDestinationError(err gopowerstore.APIError) bool {
+	log.Debugf("isReplicationDestinationError: StatusCode=%d, Message=%q", err.StatusCode, err.Message)
+	return err.StatusCode == http.StatusUnprocessableEntity && strings.Contains(err.Message, "is a replication destination")
+}
+
+func deleteISCSIVolume(ctx context.Context, volumeHandle array.VolumeHandle, arr *array.PowerStoreArray, id string) error {
+	log.WithContext(ctx).Debugf("deleteISCSIVolume called for volume %s with volumeHandle %+v", id, volumeHandle)
 	vgs, err := arr.GetClient().GetVolumeGroupsByVolumeID(ctx, id)
 	if err != nil {
 		if apiError, ok := err.(gopowerstore.APIError); !ok || !apiError.NotFound() {
@@ -1314,8 +1648,28 @@ func deleteISCSIVolume(ctx context.Context, _ array.VolumeHandle, arr *array.Pow
 		// TODO: Maybe adding volumegroup id/name to volume id can help?
 		_, err := arr.GetClient().RemoveMembersFromVolumeGroup(ctx, &gopowerstore.VolumeGroupMembers{VolumeIDs: []string{id}}, vgs.VolumeGroup[0].ID)
 		if err != nil {
-			if apiError, ok := err.(gopowerstore.APIError); ok && apiError.VolumeAlreadyRemovedFromVolumeGroup() { // idempotency check
-				log.WithContext(ctx).Debugf("Volume %s has already been removed from volume group %s", id, vgs.VolumeGroup[0].ID) // continue to delete volume
+			if apiError, ok := err.(gopowerstore.APIError); ok {
+				if apiError.VolumeAlreadyRemovedFromVolumeGroup() { // idempotency check
+					log.WithContext(ctx).Debugf("Volume %s has already been removed from volume group %s", id, vgs.VolumeGroup[0].ID) // continue to delete volume
+				} else if apiError.SyncReplicationSessionNotPaused() {
+					vgName := vgs.VolumeGroup[0].Name
+					vgID := vgs.VolumeGroup[0].ID
+					return status.Errorf(codes.FailedPrecondition,
+						"cannot delete volume %s from volume group %q (array VG ID: %s): "+
+							"sync replication session is not paused. "+
+							"To resolve: (1) find the Kubernetes ReplicationGroup — "+
+							"kubectl get rg -o json | grep -B5 \"%s\" "+
+							"(2) suspend replication: repctl --rg <rg-name> exec -a suspend "+
+							"(3) retry the deletion, then resume: repctl --rg <rg-name> exec -a resume",
+						id, vgName, vgID, vgID)
+				} else if isReplicationDestinationError(apiError) {
+					// Only a replication destination VolumeGroup can be cleaned up in csiaddons_replication
+					if err := deleteReplicationTargetVolumeGroup(ctx, arr, vgs, err); err != nil {
+						return status.Errorf(codes.Internal, "failed to remove volume %s from volume group: %s", id, err.Error())
+					}
+				} else {
+					return status.Errorf(codes.Internal, "failed to remove volume %s from volume group: %s", id, err.Error())
+				}
 			} else {
 				return status.Errorf(codes.Internal, "failed to remove volume %s from volume group: %s", id, err.Error())
 			}
@@ -1682,14 +2036,22 @@ func (s *Service) ControllerPublishVolume(ctx context.Context, req *csi.Controll
 		return nil, status.Error(codes.InvalidArgument, ErrUnknownAccessMode)
 	}
 
-	log.WithContext(ctx).WithFields(log.Fields{
+	// FG-02: defense-in-depth zone affinity check. Rejects publish when the target node's zone
+	// does not match the volume's provisioning zone stored in VolumeContext.
+	// Gracefully degrades (warning + skip) when K8s client or node lookup is unavailable.
+	if err := s.checkZoneAffinity(ctx, kubeNodeID, req.GetVolumeContext()); err != nil {
+		return nil, err
+	}
+
+	// FG-21: access operations log the zone and system identity recorded at provisioning time.
+	log.WithContext(ctx).WithFields(identifiers.WithZoneIdentity(log.Fields{
 		log.FieldComponent: "controller",
 		log.FieldOperation: "ControllerPublishVolume",
 		log.FieldVolumeID:  id,
 		log.FieldNodeID:    kubeNodeID,
 		log.FieldProtocol:  protocol,
 		log.FieldArrayID:   arr.Endpoint,
-	}).Info("publishing volume to node")
+	}, req.GetVolumeContext(), arrayID)).Info("publishing volume to node")
 
 	var publisher VolumePublisher
 	if protocol == "nfs" {
@@ -1728,6 +2090,10 @@ func (s *Service) ControllerPublishVolume(ctx context.Context, req *csi.Controll
 		isMetroFractured = metroResp.IsFractured
 		if isMetroFractured {
 			log.WithContext(ctx).Warnf("[METRO] metro volume %s is in a fractured state", req.GetVolumeId())
+			if array.IsDeferredReplay(ctx) {
+				// A replay that publishes on only one side would be marked reconciled and never restore the other side.
+				return nil, status.Errorf(codes.Unavailable, "metro session of volume %s is still fractured, deferred publish will be retried", req.GetVolumeId())
+			}
 		}
 		if localDemoted {
 			log.WithContext(ctx).Warnf("[METRO] metro volume %s has been demoted", req.GetVolumeId())
@@ -1980,6 +2346,12 @@ func (s *Service) ControllerUnpublishVolume(ctx context.Context, req *csi.Contro
 			}
 
 			log.WithContext(ctx).Infof("[METRO] Metro volume %s created journal entry for operation %s for volume %s node %s array %s", id, "ControllerUnpublishVolume", id, kubeNodeID, arrayID)
+		}
+	}
+
+	if volumeHandle.IsMetro() {
+		if err := cancelJournalEntriesFunc(ctx, volumeHandle.LocalUUID, kubeNodeID, "ControllerPublishVolume"); err != nil {
+			log.WithContext(ctx).Warnf("[METRO] could not cancel deferred publish of volume %s on node %s: %s", id, kubeNodeID, err.Error())
 		}
 	}
 

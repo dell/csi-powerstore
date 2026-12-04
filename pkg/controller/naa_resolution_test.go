@@ -1120,6 +1120,99 @@ func TestResolveNAAToVolumeID_TransientErrorExhausted(t *testing.T) {
 	mockClient.AssertNumberOfCalls(t, "GetVolumesWithFilter", NAAResolutionMaxRetries)
 }
 
+// TestIsValidNAAFormat verifies that isValidNAAFormat correctly accepts valid NAA hex strings
+// and rejects malformed values before any API call is made (Required 4).
+func TestIsValidNAAFormat(t *testing.T) {
+	valid := []string{
+		"600060480008099000000000000000001",     // 33-char hex without prefix
+		"naa.600060480008099000000000000000001", // with lowercase prefix
+		"NAA.600060480008099000000000000000001", // with uppercase prefix
+		"60006048000809900000000000000001",      // 32-char (NAA6)
+		"abcdef0123456789abcdef0123456789",      // 32 lowercase hex chars
+		"ABCDEF0123456789ABCDEF0123456789",      // 32 uppercase hex chars
+	}
+	invalid := []string{
+		"",                              // empty
+		"ZZZZ-not-a-valid-naa-id-00000", // non-hex chars (IT-15 malformed value)
+		"naa.notahexstring",             // non-hex after prefix
+		"naa.",                          // prefix only
+		"hello world",                   // spaces
+		"naa.!!!@#$",                    // special chars
+		"short",                         // too short hex fragment
+	}
+	for _, v := range valid {
+		assert.True(t, isValidNAAFormat(v), "expected valid NAA format: %q", v)
+	}
+	for _, v := range invalid {
+		assert.False(t, isValidNAAFormat(v), "expected invalid NAA format: %q", v)
+	}
+}
+
+// TestSanitizeAPIError verifies that sanitizeAPIError redacts NAA WWN values from error messages
+// so they do not appear in Warning-level log fields (Required 5).
+func TestSanitizeAPIError(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		contains string
+		notIn    string
+	}{
+		{
+			name:     "nil error",
+			err:      nil,
+			contains: "",
+		},
+		{
+			name:     "plain message without NAA",
+			err:      errors.New("timeout connecting to array"),
+			contains: "timeout connecting to array",
+		},
+		{
+			name:     "message containing lowercase naa wwn",
+			err:      fmt.Errorf("no volume found with wwn eq.naa.600060480008099000000000000000001: 404"),
+			contains: "naa.[REDACTED]",
+			notIn:    "600060480008099000000000000000001",
+		},
+		{
+			name:     "message containing uppercase NAA wwn",
+			err:      fmt.Errorf("PowerStore error: NAA.600060480008099ABCDEF0000000000 not found"),
+			contains: "naa.[REDACTED]",
+			notIn:    "600060480008099ABCDEF0000000000",
+		},
+		{
+			name:     "multiple naa references in one message",
+			err:      fmt.Errorf("conflict: naa.aabbccdd11223344aabbccdd11223344 vs naa.1122334455667788aabbccdd11223344"),
+			contains: "conflict:",
+			notIn:    "aabbccdd11223344",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := sanitizeAPIError(tc.err)
+			if tc.contains != "" {
+				assert.Contains(t, result, tc.contains)
+			}
+			if tc.notIn != "" {
+				assert.NotContains(t, result, tc.notIn)
+			}
+		})
+	}
+}
+
+// TestIsValidNAAFormat_BlocksMalformedBeforeAPICall verifies that resolveNAAToVolumeID returns
+// early with a failure result for malformed NAA values, preventing unnecessary API round-trips.
+func TestIsValidNAAFormat_BlocksMalformedBeforeAPICall(t *testing.T) {
+	ctx := context.Background()
+	mockClient := new(mocks.Client)
+	// The mock client should NOT be called at all for malformed NAA values
+	result, err := resolveNAAToVolumeID(ctx, mockClient, "ZZZZ-not-a-valid-naa-id-00000")
+	assert.NoError(t, err)
+	assert.NotNil(t, result)
+	assert.False(t, result.Success)
+	assert.Equal(t, "malformed NAA ID format", result.FailureReason)
+	mockClient.AssertNotCalled(t, "GetVolumesWithFilter", mock.Anything, mock.Anything)
+}
+
 // TestCheckFirmwareVersion_PerArrayCaching verifies that firmware version results
 // are cached independently per array ID (Comment 3 fix validation).
 func TestCheckFirmwareVersion_PerArrayCaching(t *testing.T) {

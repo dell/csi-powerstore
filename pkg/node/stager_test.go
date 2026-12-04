@@ -691,6 +691,50 @@ func TestSCSIStager_Stage(t *testing.T) {
 	})
 }
 
+func TestSCSIStager_Stage_UnformattedXFSDoesNotInspectVersion(t *testing.T) {
+	setVariables()
+	setDefaultClientMocks()
+
+	iscsiConnectorMock := new(mocks.ISCSIConnector)
+	fcConnectorMock := new(mocks.FcConnector)
+	nvmeConnectorMock := new(mocks.NVMEConnector)
+	iscsiConnectorMock.On("ConnectVolume", mock.Anything, mock.Anything).
+		Return(gobrick.Device{}, nil)
+
+	utilMock := new(mocks.UtilInterface)
+	fsMock := new(mocks.FsInterface)
+	scsiStageVolumeOK(utilMock, fsMock)
+	utilMock.On("GetDiskFormat", mock.Anything, "/dev").Return("", nil)
+
+	stager := &SCSIStager{
+		iscsiConnector: iscsiConnectorMock,
+		nvmeConnector:  nvmeConnectorMock,
+		fcConnector:    fcConnectorMock,
+	}
+
+	_, err := stager.Stage(
+		context.Background(),
+		&csi.NodeStageVolumeRequest{
+			VolumeId:          validBlockVolumeHandle,
+			PublishContext:    getValidPublishContext(),
+			StagingTargetPath: nodeStagePrivateDir,
+			VolumeCapability: getCapabilityWithVoltypeAccessFstype(
+				"mount", "single-writer", "xfs",
+			),
+		},
+		filepath.Join(nodeStagePrivateDir, validBaseVolumeID),
+		"node-1",
+		log.Fields{},
+		fsMock,
+		validBaseVolumeID,
+		false,
+		clientMock,
+	)
+
+	assert.NoError(t, err)
+	utilMock.AssertNotCalled(t, "GetXFSFormatVersion", mock.Anything, mock.Anything)
+}
+
 func TestSCSIStager_getLunAddressFromArray(t *testing.T) {
 	tests := []struct {
 		name                     string
@@ -992,12 +1036,23 @@ func TestNFSStager_AutoSelect_IPv6HostEntry(t *testing.T) {
 	nfsExportPath := "[2001:db8::16]:/test-export"
 
 	conn, err := net.Dial("udp", "[::1]:80")
-	assert.NoError(t, err)
+	if err != nil {
+		t.Skipf("IPv6 not available in this environment, skipping: %v", err)
+	}
 	defer func() { _ = conn.Close() }()
+
+	// Compute the expected NFS host entry from the actual local address returned by the
+	// routing query — this mirrors what getOutboundIP() produces at runtime and keeps
+	// the test environment-independent (the kernel may choose a link-local or loopback
+	// source address depending on the routing table, so we must not hard-code "::1/128").
+	localIPStr := conn.LocalAddr().(*net.UDPAddr).IP.String()
+	expectedHostEntry, err := identifiers.FormatNFSHostEntry(localIPStr)
+	assert.NoError(t, err)
+
 	fsMock.On("NetDial", "2001:db8::16").Return(conn, nil)
 	testClient.On("GetNFSExport", mock.Anything, "export-1").Return(gopowerstore.NFSExport{ID: "export-1"}, nil)
 	testClient.On("ModifyNFSExport", mock.Anything, mock.MatchedBy(func(req *gopowerstore.NFSExportModify) bool {
-		return len(req.AddRWRootHosts) == 1 && req.AddRWRootHosts[0] == "::1/128"
+		return len(req.AddRWRootHosts) == 1 && req.AddRWRootHosts[0] == expectedHostEntry
 	}), "export-1").Return(gopowerstore.CreateResponse{}, nil)
 	fsMock.On("WriteFile", stagingPath+".nfs-autoselect.json", mock.Anything, mock.Anything).Return(nil)
 	setupNFSMountMocks(fsMock, utilMock, stagingPath, nfsExportPath)

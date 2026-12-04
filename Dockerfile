@@ -13,7 +13,6 @@
 # some arguments that must be supplied
 ARG GOIMAGE
 ARG BASEIMAGE
-ARG VERSION="2.18.0"
 
 # Stage to build the driver
 FROM $GOIMAGE as builder
@@ -29,13 +28,14 @@ RUN make build-binary IMAGE_VERSION=$VERSION && \
 # Stage to build the driver image
 FROM $BASEIMAGE
 ARG VERSION
+ARG RELEASE
 WORKDIR /
 LABEL vendor="Dell Technologies" \
       maintainer="Dell Technologies" \
       name="csi-powerstore" \
       summary="CSI Driver for Dell EMC PowerStore" \
       description="CSI Driver for provisioning persistent storage from Dell EMC PowerStore" \
-      release="1.18.0" \
+      release=$RELEASE \
       version=$VERSION \
       license="Apache-2.0"
 COPY licenses /licenses

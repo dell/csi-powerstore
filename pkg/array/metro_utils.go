@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	drv1Client "github.com/dell/csm-dr/pkg/client"
 	log "github.com/dell/csmlog"
 	"github.com/dell/gopowerstore"
+	"google.golang.org/grpc/metadata"
 	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlClient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -49,7 +51,61 @@ const (
 	ShortTimeout     = 15 * time.Second
 	MediumTimeout    = 30 * time.Second
 	MetroPrefixRegex = `^Metro_(Demote|Promote|Reprotect).*`
+
+	// DeferredMetadataKey is the incoming gRPC metadata key set by csm-dr when replaying a journaled request.
+	DeferredMetadataKey = "csm-dr-deferred"
+
+	journalStatusPending    = "pending-reconciliation"
+	journalStatusReconciled = "reconciled"
 )
+
+// IsDeferredReplay reports whether the request is a replay of a journaled operation issued by csm-dr.
+func IsDeferredReplay(ctx context.Context) bool {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return false
+	}
+	vals := md.Get(DeferredMetadataKey)
+	return len(vals) > 0 && vals[0] == "true"
+}
+
+// CancelPendingJournalEntries marks pending journal entries of the given operations for the volume and node as
+// reconciled, so that they are not replayed after the operation they were deferred from has been superseded
+// (e.g. the volume was unstaged from the node or unpublished while the arrays were recovering).
+func CancelPendingJournalEntries(ctx context.Context, volumeUUID, nodeName string, operations ...string) error {
+	drClient, err := GetDRClientFunc(ctx)
+	if err != nil {
+		return err
+	}
+
+	var journals drv1.VolumeJournalList
+	if err := drClient.List(ctx, &journals); err != nil {
+		return err
+	}
+
+	for i := range journals.Items {
+		journal := &journals.Items[i]
+		if journal.Spec.VolumeUUID != volumeUUID {
+			continue
+		}
+		changed := false
+		for j, entry := range journal.Spec.JournalEntries {
+			if entry.Status != journalStatusPending || entry.Host != nodeName || !slices.Contains(operations, entry.Operation) {
+				continue
+			}
+			journal.Spec.JournalEntries[j].Status = journalStatusReconciled
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+		if err := drClient.Update(ctx, journal); err != nil {
+			return err
+		}
+		log.WithContext(ctx).Infof("[METRO] Cancelled superseded journal entries %v of %s for node %s", operations, journal.Name, nodeName)
+	}
+	return nil
+}
 
 func IsMetroFractured(ctx context.Context, client gopowerstore.Client, id string) (*MetroFracturedResponse, error) {
 	arrayVolume, err := client.GetVolume(ctx, id)
@@ -439,7 +495,7 @@ func CreateOrUpdateJournalEntry(ctx context.Context, name string,
 
 	deferEntry := drv1.JournalEntry{
 		Operation: operation,
-		Status:    "pending-reconciliation",
+		Status:    journalStatusPending,
 		Time:      time.Now().Format(time.RFC3339),
 		Host:      nodeName,
 		Array:     deferredArrayID,
@@ -480,11 +536,10 @@ func CreateOrUpdateJournalEntry(ctx context.Context, name string,
 
 	found := false
 	for i, entry := range journal.Spec.JournalEntries {
-		if entry.Operation == operation {
-			if entry.Status == "pending-reconciliation" && entry.Host == nodeName {
-				journal.Spec.JournalEntries[i] = deferEntry
-			}
-
+		// only a pending entry of the same operation for the same node is replaced; reconciled or cancelled
+		// entries, and entries of other nodes, must not prevent a new entry from being recorded.
+		if entry.Operation == operation && entry.Status == journalStatusPending && entry.Host == nodeName {
+			journal.Spec.JournalEntries[i] = deferEntry
 			found = true
 
 			break

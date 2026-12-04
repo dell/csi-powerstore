@@ -19,8 +19,10 @@
 package array_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"testing"
@@ -31,6 +33,7 @@ import (
 	"github.com/dell/csi-powerstore/v2/pkg/identifiers"
 	"github.com/dell/csi-powerstore/v2/pkg/identifiers/fs"
 	"github.com/dell/csm-dr/pkg/storage"
+	log "github.com/dell/csmlog"
 	"github.com/dell/gofsutil"
 	"github.com/dell/gopowerstore"
 	"github.com/dell/gopowerstore/api"
@@ -40,6 +43,8 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	k8score "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -425,11 +430,84 @@ func TestParseVolumeID(t *testing.T) {
 	})
 }
 
+func TestParseVolumeIDRejectsMalformedVolumeHandles(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "local handle has fewer than three tokens",
+			raw:  validBlockVolumeUUID + "/" + validGlobalID,
+		},
+		{
+			name: "metro remote handle has fewer than two tokens",
+			raw:  validBlockVolumeNameSCSI + ":" + validRemoteBlockVolumeUUID,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var err error
+
+			assert.NotPanics(t, func() {
+				_, err = array.ParseVolumeID(context.Background(), tt.raw, nil, nil)
+			})
+			if t.Failed() {
+				return
+			}
+
+			assert.Equal(t, codes.InvalidArgument, status.Code(err))
+			assert.Equal(t, "malformed volume id", status.Convert(err).Message())
+		})
+	}
+}
+
 func TestLocker_UpdateArrays(t *testing.T) {
 	lck := array.Locker{}
 	err := lck.UpdateArrays("./testdata/one-arr.yaml", &fs.Fs{Util: &gofsutil.FS{}}, nil)
 	assert.NoError(t, err)
 	assert.Equal(t, lck.DefaultArray().Endpoint, "https://127.0.0.1/api/rest")
+}
+
+func TestLocker_RemoveArray(t *testing.T) {
+	newLocker := func() (*array.Locker, map[string]*array.PowerStoreArray) {
+		arrs := map[string]*array.PowerStoreArray{
+			"PS-A": {GlobalID: "PS-A"}, "PS-B": {GlobalID: "PS-B"}, "PS-C": {GlobalID: "PS-C"},
+		}
+		lck := &array.Locker{}
+		lck.SetArrays(arrs)
+		lck.SetDefaultArray(arrs["PS-C"])
+		return lck, arrs
+	}
+
+	t.Run("removes a non-default array and keeps the previous map intact", func(t *testing.T) {
+		lck, arrs := newLocker()
+		before := lck.Arrays()
+		lck.RemoveArray("PS-B")
+		assert.NotContains(t, lck.Arrays(), "PS-B")
+		assert.Len(t, lck.Arrays(), 2)
+		assert.Contains(t, before, "PS-B", "readers holding the old map are not affected")
+		assert.Same(t, arrs["PS-C"], lck.DefaultArray())
+	})
+	t.Run("unknown globalID is a no-op", func(t *testing.T) {
+		lck, _ := newLocker()
+		lck.RemoveArray("PS-X")
+		assert.Len(t, lck.Arrays(), 3)
+	})
+	t.Run("removing the default reassigns the lowest remaining globalID", func(t *testing.T) {
+		lck, arrs := newLocker()
+		lck.RemoveArray("PS-C")
+		assert.Same(t, arrs["PS-A"], lck.DefaultArray())
+	})
+	t.Run("removing the last array clears the default", func(t *testing.T) {
+		lck := &array.Locker{}
+		only := &array.PowerStoreArray{GlobalID: "PS-A"}
+		lck.SetArrays(map[string]*array.PowerStoreArray{"PS-A": only})
+		lck.SetDefaultArray(only)
+		lck.RemoveArray("PS-A")
+		assert.Empty(t, lck.Arrays())
+		assert.Nil(t, lck.DefaultArray())
+	})
 }
 
 func TestLocker_GetOneArray(t *testing.T) {
@@ -1523,4 +1601,782 @@ func TestGetPowerStoreArrays_TwoIPv4ArraysAllowed(t *testing.T) {
 
 	_, _, _, err := array.GetPowerStoreArrays(&fs.Fs{Util: &gofsutil.FS{}}, "./testdata/two-arr.yaml", nil)
 	assert.NoError(t, err, "two IPv4 arrays must not trigger dual-stack rejection")
+}
+
+// ER-K8S-BR88942-001 FR-1: zone field (de)serialization on PowerStoreArray.
+func TestGetPowerStoreArrays_ZoneField(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	configContent := `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "gid-zoned"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "gid-unzoned"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: ""
+  - endpoint: "https://127.0.0.3/api/rest"
+    globalID: "gid-absent"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+`
+	tmpFile, err := os.CreateTemp("", "config-zone-*.yaml")
+	assert.NoError(t, err)
+	defer func() { _ = os.Remove(tmpFile.Name()) }()
+	_, err = tmpFile.WriteString(configContent)
+	assert.NoError(t, err)
+	_ = tmpFile.Close()
+
+	got, _, _, err := array.GetPowerStoreArrays(&fs.Fs{Util: &gofsutil.FS{}}, tmpFile.Name(), nil)
+	assert.NoError(t, err)
+
+	zoned, ok := got["gid-zoned"]
+	assert.True(t, ok)
+	assert.Equal(t, "us-east-1a", zoned.Zone, "zone present must be parsed")
+
+	unzoned, ok := got["gid-unzoned"]
+	assert.True(t, ok)
+	assert.Equal(t, "", unzoned.Zone, "zone explicitly empty must parse as empty string")
+
+	absent, ok := got["gid-absent"]
+	assert.True(t, ok)
+	assert.Equal(t, "", absent.Zone, "zone absent must default to empty string")
+}
+
+// ER-K8S-BR88942-001 FR-1 (NG-2): duplicate globalID rejection across array entries.
+func TestGetPowerStoreArrays_DuplicateGlobalID(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	t.Run("same globalID with two different zones rejected", func(t *testing.T) {
+		configContent := `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "gid-dup"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "gid-dup"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "us-east-1b"
+`
+		tmpFile, err := os.CreateTemp("", "config-dup-globalid-*.yaml")
+		assert.NoError(t, err)
+		defer func() { _ = os.Remove(tmpFile.Name()) }()
+		_, err = tmpFile.WriteString(configContent)
+		assert.NoError(t, err)
+		_ = tmpFile.Close()
+
+		_, _, _, err = array.GetPowerStoreArrays(&fs.Fs{Util: &gofsutil.FS{}}, tmpFile.Name(), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "gid-dup", "error must identify the duplicated globalID")
+	})
+
+	t.Run("same globalID appearing once accepted", func(t *testing.T) {
+		configContent := `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "gid-single"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+`
+		tmpFile, err := os.CreateTemp("", "config-single-globalid-*.yaml")
+		assert.NoError(t, err)
+		defer func() { _ = os.Remove(tmpFile.Name()) }()
+		_, err = tmpFile.WriteString(configContent)
+		assert.NoError(t, err)
+		_ = tmpFile.Close()
+
+		_, _, _, err = array.GetPowerStoreArrays(&fs.Fs{Util: &gofsutil.FS{}}, tmpFile.Name(), nil)
+		assert.NoError(t, err)
+	})
+}
+
+// ER-K8S-BR88942-001 FR-1 (FG-09): a single invalid zone must not abort driver startup; only the
+// invalid zone is isolated (excluded from zone-based provisioning), valid zones and unzoned
+// entries proceed normally. Mirrors ER §2.1 scenario "Zone validation failure rejects only the
+// invalid zone (FG-09)".
+func TestGetPowerStoreArrays_ZoneLevelIsolation(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	configContent := `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "PS-001"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+    blockProtocol: "ISCSI"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "PS-002"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "us-east-1b"
+    blockProtocol: "ISCSI"
+  - endpoint: "https://127.0.0.3/api/rest"
+    globalID: "PS-003"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "us-east-1b"
+    blockProtocol: "FC"
+`
+	tmpFile, err := os.CreateTemp("", "config-zone-isolation-*.yaml")
+	assert.NoError(t, err)
+	defer func() { _ = os.Remove(tmpFile.Name()) }()
+	_, err = tmpFile.WriteString(configContent)
+	assert.NoError(t, err)
+	_ = tmpFile.Close()
+
+	got, _, _, err := array.GetPowerStoreArrays(&fs.Fs{Util: &gofsutil.FS{}}, tmpFile.Name(), nil)
+	require.NoError(t, err, "a single invalid zone must not abort driver startup")
+
+	ps001, ok := got["PS-001"]
+	assert.True(t, ok)
+	assert.Equal(t, "us-east-1a", ps001.Zone, "valid zone us-east-1a must start normally")
+
+	ps002, ok := got["PS-002"]
+	assert.True(t, ok)
+	assert.Equal(t, "", ps002.Zone, "rejected zone us-east-1b entries must be isolated (excluded from zone-based provisioning)")
+
+	ps003, ok := got["PS-003"]
+	assert.True(t, ok)
+	assert.Equal(t, "", ps003.Zone, "rejected zone us-east-1b entries must be isolated (excluded from zone-based provisioning)")
+}
+
+// ER-K8S-BR88942-001 FR-1 (Q18, NFR-4): zone-mapping status diagnostics logged at startup (and,
+// since UpdateArrays re-invokes GetPowerStoreArrays, on every reload) — zones with their member
+// systems, unzoned entries, and rejected zones, with no credential values present (CG-SECRETS).
+// FR-1-C: logZoneMappingStatus is called from UpdateArrays (after LKG restore), not from
+// GetPowerStoreArrays. This test therefore calls UpdateArrays to trigger the diagnostic log.
+func TestGetPowerStoreArrays_ZoneMappingStatusDiagnostics(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	const secretValue = "SuperSecretPW123"
+	configContent := `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "PS-001"
+    username: "admin"
+    password: "` + secretValue + `"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+    blockProtocol: "ISCSI"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "PS-002"
+    username: "admin"
+    password: "` + secretValue + `"
+    skipCertificateValidation: true
+    zone: "us-east-1a"
+    blockProtocol: "ISCSI"
+  - endpoint: "https://127.0.0.3/api/rest"
+    globalID: "PS-003"
+    username: "admin"
+    password: "` + secretValue + `"
+    skipCertificateValidation: true
+    zone: "us-east-1b"
+    blockProtocol: "ISCSI"
+  - endpoint: "https://127.0.0.4/api/rest"
+    globalID: "PS-004"
+    username: "admin"
+    password: "` + secretValue + `"
+    skipCertificateValidation: true
+    zone: "us-east-1b"
+    blockProtocol: "FC"
+  - endpoint: "https://127.0.0.5/api/rest"
+    globalID: "PS-005"
+    username: "admin"
+    password: "` + secretValue + `"
+    skipCertificateValidation: true
+`
+	tmpFile, err := os.CreateTemp("", "config-zone-diagnostics-*.yaml")
+	assert.NoError(t, err)
+	defer func() { _ = os.Remove(tmpFile.Name()) }()
+	_, err = tmpFile.WriteString(configContent)
+	assert.NoError(t, err)
+	_ = tmpFile.Close()
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+
+	// FR-1-C: logZoneMappingStatus is now called inside UpdateArrays (after LKG restore), not
+	// inside GetPowerStoreArrays, so that it reflects post-restore effective runtime state.
+	var locker array.Locker
+	err = locker.UpdateArrays(tmpFile.Name(), &fs.Fs{Util: &gofsutil.FS{}})
+	require.NoError(t, err)
+
+	output := buf.String()
+	assert.Contains(t, output, "us-east-1a", "resolved mapping must log the valid zone")
+	assert.Contains(t, output, "PS-001", "resolved mapping must log zone member systems")
+	assert.Contains(t, output, "PS-002", "resolved mapping must log zone member systems")
+	assert.Contains(t, output, "us-east-1b", "resolved mapping must log the rejected zone")
+	assert.Contains(t, output, "PS-005", "resolved mapping must log unzoned entries")
+	assert.NotContains(t, output, secretValue, "credential values must never appear in zone-mapping diagnostics (CG-SECRETS)")
+	// NFR-3-A: username must not appear in any log line (neither in structured fields nor inline).
+	// The fix removed array.Username from the "successfully authenticated" structured log and the
+	// CSV diagnostic log. Verify neither the field key nor the actual username value leaks into
+	// the captured output.
+	assert.NotContains(t, output, `"user"`, "username field key must be absent from all log output (NFR-3-A / CG-SECRETS)")
+	assert.NotContains(t, output, `"admin"`, "username value must be absent from all log output (NFR-3-A / CG-SECRETS)")
+}
+
+// ER-K8S-BR88942-001 FR-1: per-zone protocol homogeneity validation at startup.
+// zoneWriteConfig is a package-level helper that writes a YAML config to a temp file and
+// registers a cleanup. Used by zone hot-reload tests below.
+func zoneWriteConfig(t *testing.T, content string) string {
+	t.Helper()
+	tmpFile, err := os.CreateTemp("", "config-zone-*.yaml")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Remove(tmpFile.Name()) })
+	_, err = tmpFile.WriteString(content)
+	require.NoError(t, err)
+	_ = tmpFile.Close()
+	return tmpFile.Name()
+}
+
+// ER-K8S-BR88942-001 FR-1 Scenario 5 (Q13 — hot-reload): valid zone config changes are applied
+// on hot-reload without driver restart.
+func TestUpdateArrays_ValidZoneReload_FR1_Scenario5(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	initialCfg := zoneWriteConfig(t, `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "PS-001"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+    blockProtocol: "ISCSI"
+`)
+	updatedCfg := zoneWriteConfig(t, `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "PS-001"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+    blockProtocol: "ISCSI"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "PS-004"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "us-east-1a"
+    blockProtocol: "ISCSI"
+`)
+	realFS := &fs.Fs{Util: &gofsutil.FS{}}
+
+	lck := array.Locker{}
+	require.NoError(t, lck.UpdateArrays(initialCfg, realFS, nil))
+	assert.Equal(t, "us-east-1a", lck.Arrays()["PS-001"].Zone)
+
+	// Hot-reload: PS-004 added to the same zone without restart.
+	require.NoError(t, lck.UpdateArrays(updatedCfg, realFS, nil))
+	assert.Equal(t, "us-east-1a", lck.Arrays()["PS-001"].Zone, "existing system zone must be retained")
+	assert.Equal(t, "us-east-1a", lck.Arrays()["PS-004"].Zone, "newly added system must appear in zone pool")
+}
+
+// ER-K8S-BR88942-001 FR-1 Scenario 8 (CG-5): hot-reload with a malformed config retains the
+// previous valid config; UpdateArrays returns an error and the Locker state is unchanged.
+func TestUpdateArrays_MalformedConfigRetainsPrevious_FR1_Scenario8(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	validCfg := zoneWriteConfig(t, `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "PS-001"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+    blockProtocol: "ISCSI"
+`)
+	malformedCfg := zoneWriteConfig(t, `arrays: [[[invalid yaml`)
+
+	realFS := &fs.Fs{Util: &gofsutil.FS{}}
+
+	lck := array.Locker{}
+	require.NoError(t, lck.UpdateArrays(validCfg, realFS, nil))
+	require.NotNil(t, lck.Arrays()["PS-001"])
+
+	// Reload with malformed config must return an error and preserve the previous state.
+	err := lck.UpdateArrays(malformedCfg, realFS, nil)
+	assert.Error(t, err, "malformed config reload must return an error")
+	// Previous config is retained — PS-001 is still in zone us-east-1a.
+	require.NotNil(t, lck.Arrays()["PS-001"], "previous config must be retained")
+	assert.Equal(t, "us-east-1a", lck.Arrays()["PS-001"].Zone, "previous zone assignment must be retained")
+}
+
+// ER-K8S-BR88942-001 FR-1 Hot-reload (FG-09 partial): when one zone fails validation in the new
+// config, valid zones and unzoned entries update normally while the invalid zone's systems retain
+// their last-known-good zone assignment (not silently become unzoned).
+func TestUpdateArrays_PartialReloadFG09_InvalidZoneRetainsLastKnownGood(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	// Initial config: PS-001 in zone A (ISCSI), PS-002 in zone B (FC).
+	initialCfg := zoneWriteConfig(t, `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "PS-001"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+    blockProtocol: "ISCSI"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "PS-002"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "us-east-1b"
+    blockProtocol: "FC"
+`)
+	// New config: zone A gets PS-003 (FC) alongside PS-001 (ISCSI) → mixed protocol → INVALID.
+	// Zone B updates normally (PS-002 stays FC).
+	// A new unzoned PS-004 is added.
+	updatedCfg := zoneWriteConfig(t, `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "PS-001"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+    blockProtocol: "ISCSI"
+  - endpoint: "https://127.0.0.3/api/rest"
+    globalID: "PS-003"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "us-east-1a"
+    blockProtocol: "FC"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "PS-002"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "us-east-1b"
+    blockProtocol: "FC"
+  - endpoint: "https://127.0.0.4/api/rest"
+    globalID: "PS-004"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    blockProtocol: "ISCSI"
+`)
+	realFS := &fs.Fs{Util: &gofsutil.FS{}}
+
+	lck := array.Locker{}
+	require.NoError(t, lck.UpdateArrays(initialCfg, realFS, nil))
+
+	// Partial reload: zone A is invalid in the new config.
+	require.NoError(t, lck.UpdateArrays(updatedCfg, realFS, nil))
+
+	got := lck.Arrays()
+
+	// PS-001: was in zone A, zone A is invalid in new config → FG-09 strips zone.
+	// Partial reload must restore last-known-good: PS-001 keeps zone A.
+	assert.Equal(t, "us-east-1a", got["PS-001"].Zone,
+		"PS-001 must retain last-known-good zone us-east-1a after FG-09 partial reload")
+
+	// PS-003: new system added directly into invalid zone A → no last-known-good → stays unzoned.
+	assert.Equal(t, "", got["PS-003"].Zone,
+		"PS-003 is new to the invalid zone and has no last-known-good zone; must stay unzoned")
+
+	// PS-002: zone B is valid in the new config → updated normally.
+	assert.Equal(t, "us-east-1b", got["PS-002"].Zone,
+		"PS-002 in valid zone B must be updated normally")
+
+	// PS-004: unzoned in new config → stays unzoned.
+	assert.Equal(t, "", got["PS-004"].Zone,
+		"PS-004 is unzoned in new config and must remain unzoned")
+}
+
+// TestUpdateArrays_LKGRestoreRevalidation_FR1_C verifies that a member's protocol change that makes
+// its zone mixed-protocol is not published: the rejected zone retains the complete last-known-good
+// array objects (protocol included), not just the zone string (FG-09).
+//
+// Scenario: PS-001 and PS-002 are iSCSI in zone-a (valid). The new config changes PS-001 to FC
+// while keeping it in zone-a. FG-09 rejects zone-a (mixed FC+iSCSI); both members are restored to
+// their complete prior objects (iSCSI, zone-a), so the zone stays operational and the post-restore
+// revalidation finds nothing to isolate.
+func TestUpdateArrays_LKGRestoreRevalidation_FR1_C(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	// Initial: both arrays iSCSI in zone-a → valid.
+	initialCfg := zoneWriteConfig(t, `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "PS-001"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "zone-a"
+    blockProtocol: "ISCSI"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "PS-002"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "zone-a"
+    blockProtocol: "ISCSI"
+`)
+	// Reload: PS-001 changes to FC. Zone-a now has FC+iSCSI → FG-09 rejects, and both
+	// members retain their complete LKG objects (iSCSI, zone-a).
+	reloadCfg := zoneWriteConfig(t, `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "PS-001"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "zone-a"
+    blockProtocol: "FC"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "PS-002"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "zone-a"
+    blockProtocol: "ISCSI"
+`)
+	realFS := &fs.Fs{Util: &gofsutil.FS{}}
+	lck := array.Locker{}
+	require.NoError(t, lck.UpdateArrays(initialCfg, realFS, nil))
+
+	// Reload with protocol change — the rejected zone must retain its full LKG objects.
+	require.NoError(t, lck.UpdateArrays(reloadCfg, realFS, nil))
+
+	got := lck.Arrays()
+	// Both must be restored to their full LKG state (iSCSI, zone-a): the protocol change
+	// (PS-001 iSCSI→FC) is reverted so the zone remains operational with its valid prior config.
+	assert.Equal(t, "zone-a", got["PS-001"].Zone,
+		"PS-001 must retain zone-a: full LKG object restored (protocol change reverted)")
+	assert.Equal(t, identifiers.ISCSITransport, got["PS-001"].BlockProtocol,
+		"PS-001 protocol must be reverted to iSCSI (the LKG value)")
+	assert.Equal(t, "zone-a", got["PS-002"].Zone,
+		"PS-002 must retain zone-a: full LKG object restored")
+	assert.Equal(t, identifiers.ISCSITransport, got["PS-002"].BlockProtocol,
+		"PS-002 protocol must remain iSCSI (unchanged)")
+}
+
+// TestUpdateArrays_RejectedZoneRetainsCompleteLKG_FG09 covers ISSUE-002: when a reload makes
+// zone-a mixed-protocol (new FC system PS-003) and, in the same edit, changes PS-001's endpoint,
+// PS-001 must keep its complete last-known-good object (old endpoint/IP, zone-a), the new system
+// stays unzoned, the IP matcher points at the retained endpoint, and valid zone-b updates normally.
+func TestUpdateArrays_RejectedZoneRetainsCompleteLKG_FG09(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	initialCfg := zoneWriteConfig(t, `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "PS-001"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "zone-a"
+    blockProtocol: "ISCSI"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "PS-002"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "zone-b"
+    blockProtocol: "ISCSI"
+`)
+	reloadCfg := zoneWriteConfig(t, `
+arrays:
+  - endpoint: "https://127.0.0.11/api/rest"
+    globalID: "PS-001"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "zone-a"
+    blockProtocol: "ISCSI"
+  - endpoint: "https://127.0.0.22/api/rest"
+    globalID: "PS-002"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "zone-b"
+    blockProtocol: "ISCSI"
+  - endpoint: "https://127.0.0.3/api/rest"
+    globalID: "PS-003"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "zone-a"
+    blockProtocol: "FC"
+`)
+	realFS := &fs.Fs{Util: &gofsutil.FS{}}
+	lck := array.Locker{}
+	require.NoError(t, lck.UpdateArrays(initialCfg, realFS, nil))
+	prevPS001 := lck.Arrays()["PS-001"]
+
+	require.NoError(t, lck.UpdateArrays(reloadCfg, realFS, nil))
+	got := lck.Arrays()
+
+	assert.Equal(t, "zone-a", got["PS-001"].Zone, "PS-001 retains zone-a")
+	assert.Equal(t, "https://127.0.0.1/api/rest", got["PS-001"].Endpoint, "PS-001 retains its LKG endpoint, not the rejected edit")
+	assert.Equal(t, "127.0.0.1", got["PS-001"].IP)
+	assert.Same(t, prevPS001.Client, got["PS-001"].Client, "retained object keeps the existing client session")
+	assert.NotSame(t, prevPS001, got["PS-001"], "a copy is published, the live LKG object is not mutated")
+	assert.Equal(t, "", got["PS-003"].Zone, "new system in the rejected zone has no LKG and stays unzoned")
+	assert.Equal(t, "zone-b", got["PS-002"].Zone)
+	assert.Equal(t, "https://127.0.0.22/api/rest", got["PS-002"].Endpoint, "valid zone-b updates normally")
+	assert.Equal(t, "PS-001", array.IPToArray["127.0.0.1"], "matcher points at the retained endpoint")
+	_, staleIP := array.IPToArray["127.0.0.11"]
+	assert.False(t, staleIP, "matcher must not keep the rejected endpoint")
+	assert.Same(t, got["PS-001"], lck.DefaultArray(), "default array is the retained object")
+	assert.Contains(t, lck.LastRejectedZones(), "zone-a")
+}
+
+// TestUpdateArrays_RestoreMakesPreviousZoneMixed_Isolated_FG09: PS-001 is moved from zone-x into
+// zone-a, which the same reload makes mixed-protocol. Retaining PS-001's LKG object returns it
+// (iSCSI) to zone-x, whose remaining member PS-004 changed to FC, so zone-x is isolated and reported.
+func TestUpdateArrays_RestoreMakesPreviousZoneMixed_Isolated_FG09(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	entry := func(ip, id, zone, proto string) string {
+		return fmt.Sprintf(`
+  - endpoint: "https://%s/api/rest"
+    globalID: "%s"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "%s"
+    blockProtocol: "%s"`, ip, id, zone, proto)
+	}
+	initialCfg := zoneWriteConfig(t, "arrays:"+
+		entry("127.0.0.1", "PS-001", "zone-x", "ISCSI")+
+		entry("127.0.0.4", "PS-004", "zone-x", "ISCSI")+"\n")
+	reloadCfg := zoneWriteConfig(t, "arrays:"+
+		entry("127.0.0.1", "PS-001", "zone-a", "ISCSI")+
+		entry("127.0.0.3", "PS-003", "zone-a", "FC")+
+		entry("127.0.0.4", "PS-004", "zone-x", "FC")+"\n")
+
+	realFS := &fs.Fs{Util: &gofsutil.FS{}}
+	lck := array.Locker{}
+	require.NoError(t, lck.UpdateArrays(initialCfg, realFS, nil))
+	require.NoError(t, lck.UpdateArrays(reloadCfg, realFS, nil))
+
+	got := lck.Arrays()
+	for _, id := range []string{"PS-001", "PS-003", "PS-004"} {
+		assert.Equal(t, "", got[id].Zone, "%s must be unzoned", id)
+	}
+	assert.ElementsMatch(t, []string{"zone-a", "zone-x"}, lck.LastRejectedZones())
+}
+
+func TestGetPowerStoreArrays_ZoneProtocolHomogeneity(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvThrottlingRateLimit, "1000")
+	_ = os.Setenv(identifiers.EnvMultiNASFailureThreshold, "10")
+	_ = os.Setenv(identifiers.EnvMultiNASCooldownPeriod, "2m")
+
+	writeConfig := func(t *testing.T, content string) string {
+		tmpFile, err := os.CreateTemp("", "config-zone-protocol-*.yaml")
+		assert.NoError(t, err)
+		t.Cleanup(func() { _ = os.Remove(tmpFile.Name()) })
+		_, err = tmpFile.WriteString(content)
+		assert.NoError(t, err)
+		_ = tmpFile.Close()
+		return tmpFile.Name()
+	}
+
+	t.Run("mixed protocols in same zone isolated with zone identified", func(t *testing.T) {
+		// FG-09 supersedes the original fail-whole-config behavior: a mixed-protocol zone is
+		// isolated (excluded from zone-based provisioning), not a startup-aborting error.
+		configContent := `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "gid-fc"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+    blockProtocol: "FC"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "gid-iscsi"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "us-east-1a"
+    blockProtocol: "ISCSI"
+`
+		got, _, _, err := array.GetPowerStoreArrays(&fs.Fs{Util: &gofsutil.FS{}}, writeConfig(t, configContent), nil)
+		require.NoError(t, err, "a mixed-protocol zone must not abort driver startup")
+		assert.Equal(t, "", got["gid-fc"].Zone, "offending zone must be isolated from zone-based provisioning")
+		assert.Equal(t, "", got["gid-iscsi"].Zone, "offending zone must be isolated from zone-based provisioning")
+	})
+
+	t.Run("same protocol in same zone accepted", func(t *testing.T) {
+		configContent := `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "gid-fc-1"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+    blockProtocol: "FC"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "gid-fc-2"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "us-east-1a"
+    blockProtocol: "FC"
+`
+		_, _, _, err := array.GetPowerStoreArrays(&fs.Fs{Util: &gofsutil.FS{}}, writeConfig(t, configContent), nil)
+		assert.NoError(t, err)
+	})
+
+	t.Run("mixed protocols across different zones accepted", func(t *testing.T) {
+		configContent := `
+arrays:
+  - endpoint: "https://127.0.0.1/api/rest"
+    globalID: "gid-zone-a"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    isDefault: true
+    zone: "us-east-1a"
+    blockProtocol: "FC"
+  - endpoint: "https://127.0.0.2/api/rest"
+    globalID: "gid-zone-b"
+    username: "admin"
+    password: "password"
+    skipCertificateValidation: true
+    zone: "us-east-1b"
+    blockProtocol: "ISCSI"
+`
+		_, _, _, err := array.GetPowerStoreArrays(&fs.Fs{Util: &gofsutil.FS{}}, writeConfig(t, configContent), nil)
+		assert.NoError(t, err)
+	})
+}
+
+// ER-K8S-BR88942-001 §2.1 — 12 FR-1 Gherkin Scenarios Coverage Map
+//
+// This test enumerates all 12 ER §2.1 Gherkin scenarios and maps each to the Go test(s) that
+// cover it.  It acts as a greppable traceability index: `grep -r "FR1_Scenario"` in this
+// package finds all scenario-to-test bindings.
+//
+// NOTE: This driver does NOT use godog/Cucumber; all BDD scenarios are implemented as standard
+// table-driven Go tests using testify, in alignment with the csi-powerstore test convention.
+func TestFR1_AllGherkinScenarios_CoverageMap(t *testing.T) {
+	// Each row names an ER §2.1 scenario and the Go test function(s) that verify it.
+	// The test itself is a no-op — the real assertions are in the referenced functions.
+	// Running `go test -v -run TestFR1_AllGherkinScenarios` prints the full traceability map.
+	scenarios := []struct {
+		id        string
+		name      string
+		coveredBy string
+	}{
+		{
+			"FR1-S01", "Valid zone configuration accepted at startup (AC-001)",
+			"TestGetPowerStoreArrays_ZoneField",
+		},
+		{
+			"FR1-S02", "Multi-system zone pool formed from entries with same zone value (AC-003)",
+			"TestGetPowerStoreArrays_ZoneMappingStatusDiagnostics",
+		},
+		{
+			"FR1-S03", "Mixed-protocol zone rejected at startup (Q9)",
+			"TestGetPowerStoreArrays_ZoneProtocolHomogeneity/mixed_protocols_in_same_zone_isolated",
+		},
+		{
+			"FR1-S04", "Unzoned entry coexists with zoned entries (Q4)",
+			"TestGetPowerStoreArrays_ZoneField (zone absent/empty sub-cases)",
+		},
+		{
+			"FR1-S05", "Hot-reload of zone configuration changes (Q13)",
+			"TestUpdateArrays_ValidZoneReload_FR1_Scenario5 + TestZoneAwareReload_ValidReload_AppliesChanges_FR1_Scenario5",
+		},
+		{
+			"FR1-S06", "Orphaned PV warning on system removal from zone (Q13)",
+			"TestZoneLifecycle_OrphanedPVWarning_Q13_FR1_Scenario6",
+		},
+		{
+			"FR1-S07", "Duplicate globalID with different zones rejected at startup (NG-2)",
+			"TestGetPowerStoreArrays_DuplicateGlobalID",
+		},
+		{
+			"FR1-S08", "Hot-reload with invalid configuration retains previous config (CG-5)",
+			"TestUpdateArrays_MalformedConfigRetainsPrevious_FR1_Scenario8 + TestZoneAwareReload_ReloadFailure_RetainsPreviousConfig_CG5 + TestHandleConfigChange_*_MalformedConfig_NoTerminate_CG5",
+		},
+		{
+			"FR1-S09", "Zone validation failure rejects only the invalid zone (FG-09)",
+			"TestGetPowerStoreArrays_ZoneLevelIsolation + TestUpdateArrays_PartialReloadFG09_InvalidZoneRetainsLastKnownGood",
+		},
+		{
+			"FR1-S10", "System zone-field-only removal — safe (FG-04)",
+			"TestZoneLifecycle_ZoneFieldOnlyRemoval_SystemRemainsActive_FG04_FR1_Scenario10",
+		},
+		{
+			"FR1-S11", "Full array entry removed with PVs present — hard warning emitted (FG-04)",
+			"TestZoneLifecycle_FullEntryRemoval_HardWarning_FG04_FR1_Scenario11",
+		},
+		{
+			"FR1-S12", "System moved between zones via zone field change (FG-11)",
+			"TestZoneLifecycle_ZoneToZoneMove_WarningEvent_FG11_FR1_Scenario12",
+		},
+	}
+
+	for _, s := range scenarios {
+		t.Logf("[%s] %s — covered by: %s", s.id, s.name, s.coveredBy)
+		// Validate the coverage claim is non-empty (trivial, but documents intent).
+		assert.NotEmpty(t, s.coveredBy, "scenario %s must have at least one covering test", s.id)
+	}
 }

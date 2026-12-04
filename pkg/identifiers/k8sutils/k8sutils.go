@@ -1,18 +1,20 @@
 /*
- Copyright (c) 2023-2025 Dell Inc, or its subsidiaries.
-
- Licensed under the Apache License, Version 2.0 (the "License");
- you may not use this file except in compliance with the License.
- You may obtain a copy of the License at
-
-      http://www.apache.org/licenses/LICENSE-2.0
-
- Unless required by applicable law or agreed to in writing, software
- distributed under the License is distributed on an "AS IS" BASIS,
- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- See the License for the specific language governing permissions and
- limitations under the License.
-*/
+ *
+ * Copyright © 2023-2026 Dell Inc. or its subsidiaries. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
 
 package k8sutils
 
@@ -28,11 +30,14 @@ import (
 	log "github.com/dell/csmlog"
 	k8score "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
+	typedv1core "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
+	"k8s.io/client-go/tools/record"
 	metricsv1beta1api "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 	metricsv1beta1 "k8s.io/metrics/pkg/client/clientset/versioned/typed/metrics/v1beta1"
 )
@@ -328,6 +333,56 @@ var GetNodeByCSINodeID = func(ctx context.Context, driverKey string, csiNodeID s
 	return Kubeclient.GetNodeByCSINodeID(ctx, driverKey, csiNodeID, keyNodeID)
 }
 
+const (
+	// pvLookupTimeout is the maximum time allowed to list PersistentVolumes when resolving zone identity.
+	pvLookupTimeout = 5 * time.Second
+
+	// pvLookupPageSize is the page size used when listing PersistentVolumes, so a cluster with many
+	// volumes is read in chunks instead of one very large response.
+	pvLookupPageSize = 500
+)
+
+// GetPVZoneIdentity looks up the PersistentVolume whose CSI volumeHandle matches volumeHandle
+// and driverName, then returns the provisioning-time zone and system globalID stored in its
+// VolumeAttributes (FR-4-B, FG-21). Returns ("", "", false) on any error or when the PV has
+// no zone identity (e.g. it was provisioned before Multi-AZ was enabled).
+// This is a package-level function so it can be stubbed in tests.
+var GetPVZoneIdentity = func(ctx context.Context, volumeHandle, driverName string) (zone, systemGlobalID string, found bool) {
+	if Kubeclient == nil || Kubeclient.Clientset == nil {
+		return "", "", false
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, pvLookupTimeout)
+	defer cancel()
+
+	opts := v1.ListOptions{Limit: pvLookupPageSize}
+	for {
+		pvList, err := Kubeclient.Clientset.CoreV1().PersistentVolumes().List(lookupCtx, opts)
+		if err != nil {
+			log.Warnf("GetPVZoneIdentity: failed to list PersistentVolumes for volume handle %q: %v", volumeHandle, err)
+			return "", "", false
+		}
+		for i := range pvList.Items {
+			pv := &pvList.Items[i]
+			if pv.Spec.CSI == nil {
+				continue
+			}
+			if pv.Spec.CSI.Driver != driverName || pv.Spec.CSI.VolumeHandle != volumeHandle {
+				continue
+			}
+			z := pv.Spec.CSI.VolumeAttributes["csi.dell.com/zone"]
+			if z == "" {
+				return "", "", false
+			}
+			sys := pv.Spec.CSI.VolumeAttributes["csi.dell.com/zoneSystemGlobalID"]
+			return z, sys, true
+		}
+		if pvList.Continue == "" {
+			return "", "", false
+		}
+		opts.Continue = pvList.Continue
+	}
+}
+
 // LeaderElectionForMetrics - Initialize leader election for metrics collection
 // This uses the k8s.io/client-go/tools/leaderelection library
 func LeaderElectionForMetrics(ctx context.Context, clientset kubernetes.Interface, lockName string, namespace string,
@@ -381,4 +436,22 @@ func LeaderElectionForMetrics(ctx context.Context, clientset kubernetes.Interfac
 	log.Infof("Starting leader election for %s in namespace %s with identity %s", lockName, namespace, identity)
 	le.Run(ctx)
 	return nil
+}
+
+// CreateEventRecorder creates a Kubernetes event recorder and broadcaster from a clientset.
+// The component name is used as the EventSource.Component in all emitted events.
+// The caller must call broadcaster.Shutdown() during service shutdown to stop background goroutines.
+// This is a shared factory so node, groupcontroller, and other non-controller services can create
+// event recorders without importing the controller package (FR-1-B, CG-5).
+func CreateEventRecorder(clientset kubernetes.Interface, component string) (record.EventRecorder, record.EventBroadcaster, error) {
+	eventBroadcaster := record.NewBroadcaster()
+	eventBroadcaster.StartRecordingToSink(&typedv1core.EventSinkImpl{Interface: clientset.CoreV1().Events("")})
+
+	scheme := runtime.NewScheme()
+	if err := k8score.AddToScheme(scheme); err != nil {
+		return nil, nil, fmt.Errorf("failed to add corev1 to scheme: %w", err)
+	}
+
+	eventRecorder := eventBroadcaster.NewRecorder(scheme, k8score.EventSource{Component: component})
+	return eventRecorder, eventBroadcaster, nil
 }

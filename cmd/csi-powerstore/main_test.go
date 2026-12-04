@@ -1221,6 +1221,36 @@ func TestMainControllerMode_EmptyManifestSemver(t *testing.T) {
 	main()
 }
 
+func TestInitControllerService_RegistersMultiAZMetrics(t *testing.T) {
+	tmpDir := t.TempDir()
+	config := copyConfigFileToTmpDir(t, "../../pkg/array/testdata/one-arr.yaml", tmpDir)
+
+	defaultK8sConfigFunc := k8sutils.InClusterConfigFunc
+	defaultK8sClientsetFunc := k8sutils.NewForConfigFunc
+	k8sutils.InClusterConfigFunc = func() (*rest.Config, error) { return &rest.Config{}, nil }
+	k8sutils.NewForConfigFunc = func(_ *rest.Config) (kubernetes.Interface, error) { return fake.NewClientset(), nil }
+	defer func() {
+		k8sutils.InClusterConfigFunc = defaultK8sConfigFunc
+		k8sutils.NewForConfigFunc = defaultK8sClientsetFunc
+	}()
+
+	f := &mocks.FsInterface{}
+	f.On("ReadFile", config).Return([]byte{}, nil)
+	registry := prometheus.NewRegistry()
+
+	controllerService, err := initControllerService(f, config, registry)
+	require.NoError(t, err)
+	t.Cleanup(controllerService.ZonePoolMgr.Stop)
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	var names []string
+	for _, fam := range families {
+		names = append(names, fam.GetName())
+	}
+	assert.Contains(t, names, controller.MetricMultiAZZonesTotal)
+}
+
 func TestHandleConfigChange_ControllerMode(t *testing.T) {
 	tmpDir := t.TempDir()
 	config := copyConfigFileToTmpDir(t, "../../pkg/array/testdata/one-arr.yaml", tmpDir)
@@ -1343,14 +1373,14 @@ func TestSetupGracefulShutdown(_ *testing.T) {
 	// but we can at least verify it starts without error
 	var mu sync.Mutex
 	var metricsState *metricsruntime.RuntimeState
-	setupGracefulShutdown("controller", &mu, &metricsState, nil)
+	setupGracefulShutdown("controller", &mu, &metricsState, nil, nil, nil)
 
 	// Give it a moment to start the goroutine
 	time.Sleep(10 * time.Millisecond)
 
 	// Test with a non-nil metricsState
 	metricsStateWithValue := &metricsruntime.RuntimeState{}
-	setupGracefulShutdown("node", &mu, &metricsStateWithValue, nil)
+	setupGracefulShutdown("node", &mu, &metricsStateWithValue, nil, nil, nil)
 
 	// Give it a moment to start the goroutine
 	time.Sleep(10 * time.Millisecond)
@@ -1537,7 +1567,7 @@ func TestMainControllerMode_CSMDRInvalidParseDefaultsTrue(t *testing.T) {
 func TestSetupGracefulShutdown_SignalHandling(t *testing.T) {
 	var mu sync.Mutex
 	var metricsState *metricsruntime.RuntimeState
-	setupGracefulShutdown("controller", &mu, &metricsState, nil)
+	setupGracefulShutdown("controller", &mu, &metricsState, nil, nil, nil)
 
 	// Send SIGTERM to trigger the signal handler
 	p, err := os.FindProcess(os.Getpid())
@@ -1555,7 +1585,7 @@ func TestSetupGracefulShutdown_WithMetricsState(t *testing.T) {
 	var mu sync.Mutex
 	metricsState := &metricsruntime.RuntimeState{}
 	originalState := metricsState
-	setupGracefulShutdown("node", &mu, &metricsState, nil)
+	setupGracefulShutdown("node", &mu, &metricsState, nil, nil, nil)
 
 	time.Sleep(50 * time.Millisecond)
 
@@ -1733,4 +1763,91 @@ func TestMainControllerMode_CSIAddonsReplicationParseErr(t *testing.T) {
 	}()
 
 	main()
+}
+
+// ER-K8S-BR88942-001 FR-1 Scenario 8 (CG-5): controller handleConfigChange with a bad config
+// must NOT call log.Fatal / os.Exit — it must return normally, retain previous state, and allow
+// the driver to keep running.
+func TestHandleConfigChange_ControllerMode_MalformedConfig_NoTerminate_CG5(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	defaultK8sConfigFunc := k8sutils.InClusterConfigFunc
+	defaultK8sClientsetFunc := k8sutils.NewForConfigFunc
+	k8sutils.InClusterConfigFunc = func() (*rest.Config, error) { return &rest.Config{}, nil }
+	k8sutils.NewForConfigFunc = func(_ *rest.Config) (kubernetes.Interface, error) {
+		return fake.NewClientset(), nil
+	}
+	defer func() {
+		k8sutils.InClusterConfigFunc = defaultK8sConfigFunc
+		k8sutils.NewForConfigFunc = defaultK8sClientsetFunc
+	}()
+
+	// Initialise controller service with a valid config so it has state to retain.
+	validConfig := copyConfigFileToTmpDir(t, "../../pkg/array/testdata/one-arr.yaml", tmpDir)
+	f := &mocks.FsInterface{}
+	f.On("ReadFile", validConfig).Return([]byte{}, nil)
+	controllerService, err := initControllerService(f, validConfig, prometheus.NewRegistry())
+	require.NoError(t, err)
+	groupControllerService, err := initGroupControllerService(f, validConfig, prometheus.NewRegistry())
+	require.NoError(t, err)
+
+	prevArrayCount := len(controllerService.Arrays())
+
+	// Malformed config file: handleConfigChange must return without panicking or calling os.Exit.
+	malformedConfig := filepath.Join(tmpDir, "bad-config.yaml")
+	require.NoError(t, os.WriteFile(malformedConfig, []byte("arrays: [[[invalid"), 0o600))
+
+	realF := &fs.Fs{Util: nil} // real fs.Fs so ReadFile hits the actual file
+	e := fsnotify.Event{Name: malformedConfig, Op: fsnotify.Write}
+	var mu sync.Mutex
+	var metricsState *metricsruntime.RuntimeState
+
+	// If handleConfigChange called log.Fatalf this goroutine would os.Exit; the test would
+	// crash rather than produce a FAIL.  A successful return proves CG-5 compliance.
+	panicked := false
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				panicked = true
+			}
+		}()
+		handleConfigChange(e, "controller", realF, malformedConfig, prometheus.NewRegistry(), false, nil, &mu, &metricsState, &collectors.SharedMetadataChecker{}, controllerService, groupControllerService, nil, nil)
+	}()
+	assert.False(t, panicked, "handleConfigChange must not panic on malformed config (CG-5)")
+
+	// Previous arrays are retained — controller service state is unchanged.
+	assert.Equal(t, prevArrayCount, len(controllerService.Arrays()),
+		"controller service must retain its previous arrays after a failed reload (CG-5)")
+}
+
+// ER-K8S-BR88942-001 FR-1 Scenario 8 (CG-5): node handleConfigChange with a bad config
+// must NOT call log.Fatal / os.Exit — it must return normally.
+func TestHandleConfigChange_NodeMode_MalformedConfig_NoTerminate_CG5(t *testing.T) {
+	tmpDir := t.TempDir()
+	validConfig := copyConfigFileToTmpDir(t, "../../pkg/array/testdata/one-arr.yaml", tmpDir)
+
+	nodeService := &node.Service{}
+	realF := &fs.Fs{Util: nil}
+	require.NoError(t, nodeService.UpdateArrays(validConfig, realF))
+	prevArrayCount := len(nodeService.Arrays())
+
+	malformedConfig := filepath.Join(tmpDir, "node-bad.yaml")
+	require.NoError(t, os.WriteFile(malformedConfig, []byte("arrays: [[[invalid"), 0o600))
+
+	e := fsnotify.Event{Name: malformedConfig, Op: fsnotify.Write}
+	var mu sync.Mutex
+	var metricsState *metricsruntime.RuntimeState
+
+	panicked := false
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				panicked = true
+			}
+		}()
+		handleConfigChange(e, "node", realF, malformedConfig, prometheus.NewRegistry(), false, nil, &mu, &metricsState, &collectors.SharedMetadataChecker{}, nil, nil, nodeService, nil)
+	}()
+	assert.False(t, panicked, "handleConfigChange must not panic on malformed config in node mode (CG-5)")
+	assert.Equal(t, prevArrayCount, len(nodeService.Arrays()),
+		"node service must retain its previous arrays after a failed reload (CG-5)")
 }

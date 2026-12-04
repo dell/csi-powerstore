@@ -188,19 +188,75 @@ func getArrayConnectivityStatus(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// connectivityProbe is one running node-to-array probe goroutine.
+type connectivityProbe struct {
+	arr    *array.PowerStoreArray // the array object this probe uses
+	cancel context.CancelFunc
+	done   chan struct{} // closed when the probe goroutine has returned
+}
+
 // startNodeToArrayConnectivityCheck starts connectivityTest as one goroutine for each array
 func (s *Service) startNodeToArrayConnectivityCheck(ctx context.Context) {
 	log.WithContext(ctx).Debug("startNodeToArrayConnectivityCheck called")
 	probeStatus = new(sync.Map)
+	s.probesMu.Lock()
+	s.probeCtx = ctx
+	s.probes = nil
+	s.probesMu.Unlock()
 	// in case if we want to store the status of default array, uncomment below line
 	// powerStoreArray := s.DefaultArray()
-	powerStoreArray := s.Arrays()
-	for _, array := range powerStoreArray {
-		// start one goroutine for each array, so each array's nodeProbe run concurrently
-		// should we really store the status of all array instead of default one, currently podman query only default array?
-		go s.testConnectivityAndUpdateStatus(ctx, array, identifiers.PodmonArrayConnectivityTimeout)
-	}
+	// start one goroutine for each array, so each array's nodeProbe run concurrently
+	// should we really store the status of all array instead of default one, currently podman query only default array?
+	s.reconcileConnectivityProbes()
 	log.WithContext(ctx).Infof("startNodeToArrayConnectivityCheck is running probes at pollingFrequency %d ", pollingFrequencyInSeconds/2)
+}
+
+// reconcileConnectivityProbes brings the running probes in line with the current arrays. It starts a
+// probe for every array that has none (arrays added by a hot-reload), restarts the probe of an array
+// whose object was replaced by a reload (so it uses the new client, not the old one), and stops the
+// probe and clears the status of every array that was removed. It does nothing until
+// startNodeToArrayConnectivityCheck has run, for example when podmon is disabled.
+func (s *Service) reconcileConnectivityProbes() {
+	s.probesMu.Lock()
+	defer s.probesMu.Unlock()
+	if s.probeCtx == nil {
+		return
+	}
+	if s.probes == nil {
+		s.probes = make(map[string]*connectivityProbe)
+	}
+
+	run := s.probeRunner
+	if run == nil {
+		run = func(ctx context.Context, arr *array.PowerStoreArray) {
+			s.testConnectivityAndUpdateStatus(ctx, arr, identifiers.PodmonArrayConnectivityTimeout)
+		}
+	}
+
+	current := s.Arrays()
+	for id, p := range s.probes {
+		cur, exists := current[id]
+		if exists && cur == p.arr {
+			continue
+		}
+		p.cancel()
+		delete(s.probes, id)
+		if !exists && probeStatus != nil {
+			probeStatus.Delete(id)
+		}
+	}
+	for id, arr := range current {
+		if _, running := s.probes[id]; running {
+			continue
+		}
+		probeCtx, cancel := context.WithCancel(s.probeCtx)
+		probe := &connectivityProbe{arr: arr, cancel: cancel, done: make(chan struct{})}
+		s.probes[id] = probe
+		go func() {
+			defer close(probe.done)
+			run(probeCtx, arr)
+		}()
+	}
 }
 
 // testConnectivityAndUpdateStatus runs probe to test connectivity from node to array
@@ -209,9 +265,12 @@ func (s *Service) testConnectivityAndUpdateStatus(ctx context.Context, array *ar
 	defer func() {
 		if err := recover(); err != nil {
 			log.WithContext(ctx).Errorf("panic occurred in testConnectivityAndUpdateStatus: %s for array having %s", err, array.GlobalID)
+			// A panic restarts the probe. A normal return means the probe was cancelled or the
+			// service is stopping, and must not start another goroutine.
+			if ctx.Err() == nil {
+				go s.testConnectivityAndUpdateStatus(ctx, array, timeout)
+			}
 		}
-		// if panic occurs restart new goroutine
-		go s.testConnectivityAndUpdateStatus(ctx, array, timeout)
 	}()
 	var status identifiers.ArrayConnectivityStatus
 	for {
@@ -242,9 +301,15 @@ func (s *Service) testConnectivityAndUpdateStatus(ctx context.Context, array *ar
 			log.WithContext(ctx).Debugf("Probe failed for array '%s' error:'%s'", array.GlobalID, err)
 		}
 		status.LastAttempt = time.Now().Unix()
+		cancel()
+		if ctx.Err() != nil {
+			// The probe was stopped (array removed or replaced) while probing: do not write a status
+			// that would outlive it.
+			log.WithContext(ctx).Infof("Context cancelled, stopping connectivity check for array %s", array.GlobalID)
+			return
+		}
 		log.WithContext(ctx).Debugf("array %s , storing status %+v", array.GlobalID, status)
 		probeStatus.Store(array.GlobalID, status)
-		cancel()
 		// sleep for half the pollingFrequency and run check again
 		select {
 		case <-ctx.Done():
@@ -279,7 +344,11 @@ func (s *Service) nodeProbe(ctx context.Context, array *array.PowerStoreArray) e
 	log.WithContext(ctx).Debugf("Successfully got Host on %s", array.GlobalID)
 	s.populateTargetsInCache(array)
 	// check if nvme sessions are active
-	if s.useNVME[array.GlobalID] {
+	s.protocolMu.RLock()
+	probeUseNVME := s.useNVME[array.GlobalID]
+	probeUseFC := s.useFC[array.GlobalID]
+	s.protocolMu.RUnlock()
+	if probeUseNVME {
 		log.WithContext(ctx).WithFields(log.Fields{
 			log.FieldComponent: "node",
 			log.FieldOperation: "nodeProbe",
@@ -287,7 +356,10 @@ func (s *Service) nodeProbe(ctx context.Context, array *array.PowerStoreArray) e
 			log.FieldArrayID:   array.GlobalID,
 		}).Debug("checking if NVMe sessions are active on node")
 		sessions, _ := s.nvmeLib.GetSessions()
-		for _, target := range s.nvmeTargets[array.GlobalID] {
+		s.targetsMu.RLock()
+		nvmeTargetsCopy := append([]string(nil), s.nvmeTargets[array.GlobalID]...)
+		s.targetsMu.RUnlock()
+		for _, target := range nvmeTargetsCopy {
 			for _, session := range sessions {
 				log.WithContext(ctx).Debugf("matching %v with %v", target, session)
 				if session.Target == target && session.NVMESessionState == gonvme.NVMESessionStateLive {
@@ -308,7 +380,7 @@ func (s *Service) nodeProbe(ctx context.Context, array *array.PowerStoreArray) e
 			return nil
 		}
 		return fmt.Errorf("no active nvme sessions")
-	} else if s.useFC[array.GlobalID] {
+	} else if probeUseFC {
 		log.WithContext(ctx).WithFields(log.Fields{
 			log.FieldComponent: "node",
 			log.FieldOperation: "nodeProbe",
@@ -331,7 +403,10 @@ func (s *Service) nodeProbe(ctx context.Context, array *array.PowerStoreArray) e
 		log.FieldArrayID:   array.GlobalID,
 	}).Debug("checking if iSCSI sessions are active on node")
 	sessions, _ := s.iscsiLib.GetSessions()
-	for _, target := range s.iscsiTargets[array.GlobalID] {
+	s.targetsMu.RLock()
+	iscsiTargetsCopy := append([]string(nil), s.iscsiTargets[array.GlobalID]...)
+	s.targetsMu.RUnlock()
+	for _, target := range iscsiTargetsCopy {
 		for _, session := range sessions {
 			log.WithContext(ctx).Debugf("matching %v with %v", target, session)
 			if session.Target == target && session.ISCSISessionState == goiscsi.ISCSISessionStateLOGGEDIN {
@@ -356,14 +431,22 @@ func (s *Service) nodeProbe(ctx context.Context, array *array.PowerStoreArray) e
 
 // populateTargetsInCache checks if nvmeTargets or iscsiTargets in cache is empty, try to fetch the targets from array and populate the cache
 func (s *Service) populateTargetsInCache(array *array.PowerStoreArray) {
+	s.protocolMu.RLock()
+	cacheUseNVME := s.useNVME[array.GlobalID]
+	cacheUseFC := s.useFC[array.GlobalID]
+	s.protocolMu.RUnlock()
+
 	// if nvmeTargets in cache is empty
 	// this could be empty in 2 cases: Either container is getting restarted or discovery & login has failed in NodeGetInfo
-	if s.useNVME[array.GlobalID] {
-		if len(s.nvmeTargets[array.GlobalID]) != 0 {
+	if cacheUseNVME {
+		s.targetsMu.RLock()
+		nvmeCacheLen := len(s.nvmeTargets[array.GlobalID])
+		s.targetsMu.RUnlock()
+		if nvmeCacheLen != 0 {
 			return
 		}
 		// for NVMeFC
-		if s.useFC[array.GlobalID] {
+		if cacheUseFC {
 			nvmefcInfo, err := identifiers.GetNVMEFCTargetInfoFromStorage(array.GetClient(), "")
 			if err != nil {
 				log.Errorf("couldn't get targets from the array: %s", err.Error())
@@ -380,8 +463,10 @@ func (s *Service) populateTargetsInCache(array *array.PowerStoreArray) {
 					continue
 				}
 				for _, target := range NVMeFCTargets {
+					s.targetsMu.Lock()
 					otherTargets := s.nvmeTargets[array.GlobalID]
 					s.nvmeTargets[array.GlobalID] = append(otherTargets, target.TargetNqn)
+					s.targetsMu.Unlock()
 				}
 				break
 			}
@@ -425,8 +510,10 @@ func (s *Service) populateTargetsInCache(array *array.PowerStoreArray) {
 					continue
 				}
 				for _, target := range nvmeTargets {
+					s.targetsMu.Lock()
 					otherTargets := s.nvmeTargets[array.GlobalID]
 					s.nvmeTargets[array.GlobalID] = append(otherTargets, target.TargetNqn)
+					s.targetsMu.Unlock()
 				}
 
 				// mark this network ID as discovered so we don't discover another portal in the same network
@@ -434,9 +521,12 @@ func (s *Service) populateTargetsInCache(array *array.PowerStoreArray) {
 				networkIDs[address.NetworkID] = struct{}{}
 			}
 		}
-	} else if !s.useFC[array.GlobalID] && !s.useNFS {
+	} else if !cacheUseFC && !s.useNFS {
 		// if iscsiTargets in cache is empty
-		if len(s.iscsiTargets[array.GlobalID]) != 0 {
+		s.targetsMu.RLock()
+		iscsiCacheLen := len(s.iscsiTargets[array.GlobalID])
+		s.targetsMu.RUnlock()
+		if iscsiCacheLen != 0 {
 			return
 		}
 		infoList, err := identifiers.GetISCSITargetsInfoFromStorage(array.GetClient(), "")
@@ -476,8 +566,10 @@ func (s *Service) populateTargetsInCache(array *array.PowerStoreArray) {
 					continue
 				}
 				for _, target := range iscsiTargets {
+					s.targetsMu.Lock()
 					otherTargets := s.iscsiTargets[array.GlobalID]
 					s.iscsiTargets[array.GlobalID] = append(otherTargets, target.Target)
+					s.targetsMu.Unlock()
 				}
 
 				// mark this network ID as discovered so we don't discover another portal in the same network

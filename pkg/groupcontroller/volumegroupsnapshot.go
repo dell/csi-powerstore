@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dell/csi-powerstore/v2/pkg/array"
@@ -29,6 +30,9 @@ import (
 
 // VolumeGroupSnapshotManager manages group snapshot operations
 type VolumeGroupSnapshotManager struct {
+	// mu guards arrays, which is replaced on every successful configuration reload while group
+	// snapshot requests are being served.
+	mu     sync.RWMutex
 	arrays map[string]*array.PowerStoreArray
 }
 
@@ -58,9 +62,20 @@ func NewVolumeGroupSnapshotManager() *VolumeGroupSnapshotManager {
 // =============================================================================
 // These functions handle the initialization and configuration of the VolumeGroupSnapshotManager.
 
-// SetArrays sets the available arrays for the manager
+// SetArrays sets the available arrays for the manager. It is called at startup and again after every
+// successful configuration reload, so requests always see the current arrays and their clients.
 func (m *VolumeGroupSnapshotManager) SetArrays(arrays map[string]*array.PowerStoreArray) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.arrays = arrays
+}
+
+// arrayByID returns the current array with the given global ID.
+func (m *VolumeGroupSnapshotManager) arrayByID(arrayID string) (*array.PowerStoreArray, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	arr, exists := m.arrays[arrayID]
+	return arr, exists
 }
 
 // =============================================================================
@@ -138,10 +153,10 @@ func (m *VolumeGroupSnapshotManager) DeleteVolumeGroupSnapshot(ctx context.Conte
 
 	log.WithContext(ctx).Infof("Deleting group snapshot %s (native ID: %s) using array %s", csiGroupSnapshotID, nativeSnapshotID, arrayID)
 
-	if _, exists := m.arrays[arrayID]; !exists {
+	arr, exists := m.arrayByID(arrayID)
+	if !exists {
 		return nil, status.Errorf(codes.NotFound, "array %s not found for group snapshot %s", arrayID, csiGroupSnapshotID)
 	}
-	arr := m.arrays[arrayID]
 
 	var err error
 	_, err = arr.GetClient().DeleteVolumeGroup(ctx, nativeSnapshotID)
@@ -181,10 +196,10 @@ func (m *VolumeGroupSnapshotManager) GetVolumeGroupSnapshot(ctx context.Context,
 
 	log.WithContext(ctx).Infof("Getting group snapshot %s (native ID: %s) using array %s", csiGroupSnapshotID, nativeSnapshotID, arrayID)
 
-	if _, exists := m.arrays[arrayID]; !exists {
+	arr, exists := m.arrayByID(arrayID)
+	if !exists {
 		return nil, status.Errorf(codes.NotFound, "array %s not found for group snapshot %s", arrayID, csiGroupSnapshotID)
 	}
-	arr := m.arrays[arrayID]
 
 	volumeGroupSnapshot, err := arr.GetClient().GetVolumeGroupSnapshot(ctx, nativeSnapshotID)
 	if err != nil {
@@ -373,10 +388,10 @@ func (m *VolumeGroupSnapshotManager) getArrayForVolume(volumeID string) (*array.
 	log.Debugf("Looking up volume: CSI ID=%s, Actual ID=%s, Array ID=%s", volumeID, actualVolumeID, arrayID)
 
 	// Get array (volume existence will be validated later during group detection)
-	if _, exists := m.arrays[arrayID]; !exists {
+	arr, exists := m.arrayByID(arrayID)
+	if !exists {
 		return nil, status.Errorf(codes.NotFound, "array %s not found", arrayID)
 	}
-	arr := m.arrays[arrayID]
 
 	log.Debugf("Successfully validated array %s for volume %s", arrayID, actualVolumeID)
 	return arr, nil

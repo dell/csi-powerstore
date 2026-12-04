@@ -21,6 +21,7 @@ package controller
 import (
 	"context"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,20 @@ import (
 	log "github.com/dell/csmlog"
 	"github.com/dell/gopowerstore"
 )
+
+// naaWWNPattern matches NAA WWN identifiers (naa. prefix followed by hex digits).
+// Used to sanitize log error_details fields so that NAA WWNs are not exposed in Warn-level logs.
+var naaWWNPattern = regexp.MustCompile(`(?i)naa\.[0-9a-fA-F]+`)
+
+// sanitizeAPIError redacts NAA WWN values from an error message before it is written to logs.
+// PowerStore API errors can echo the queried WWN; exposing it at Warn level would violate
+// the security NFR that prohibits logging volume identifiers in discoverable log fields.
+func sanitizeAPIError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return naaWWNPattern.ReplaceAllString(err.Error(), "naa.[REDACTED]")
+}
 
 // NAA resolution constants
 const (
@@ -104,6 +119,21 @@ func normalizeNAAID(naaID string) string {
 	return NAAPrefix + naaID
 }
 
+// naaHexPattern matches a purely hexadecimal string of the length range used by PowerStore NAA6 WWNs.
+var naaHexPattern = regexp.MustCompile(`^[0-9a-fA-F]{16,64}$`)
+
+// isValidNAAFormat returns false when the supplied NAA ID is obviously malformed — i.e., the
+// hex portion (after stripping any "naa." prefix) contains non-hex characters.  This catches
+// label values like "ZZZZ-not-a-valid-naa-id-00000" before an unnecessary API round-trip and
+// retry cycle is initiated.
+func isValidNAAFormat(naaID string) bool {
+	if naaID == "" {
+		return false
+	}
+	hex := strings.TrimPrefix(strings.ToLower(naaID), NAAPrefix)
+	return naaHexPattern.MatchString(hex)
+}
+
 // isTransientError checks if the HTTP status code indicates a transient error that should be retried
 func isTransientError(statusCode int) bool {
 	switch statusCode {
@@ -127,8 +157,27 @@ func resolveNAAToVolumeID(ctx context.Context, client gopowerstore.Client, naaID
 		}, nil
 	}
 
+	// Reject obviously malformed NAA values before issuing any API call.
+	// This avoids unnecessary round-trips and retries for values that can never
+	// match a volume WWN (e.g. Kubernetes label values that are not hex strings).
+	if !isValidNAAFormat(naaID) {
+		log.WithFields(log.Fields{
+			log.FieldComponent:  "controller",
+			log.FieldOperation:  "NAAResolution",
+			"resolution_status": "failure",
+		}).Warnf("NAA ID has invalid format; provisioning without affinity hint")
+		return &NAAResolutionResult{
+			Success:       false,
+			FailureReason: "malformed NAA ID format",
+		}, nil
+	}
+
 	normalizedNAA := normalizeNAAID(naaID)
-	log.Debugf("Resolving NAA ID: %s (normalized)", normalizedNAA)
+	log.WithFields(log.Fields{
+		log.FieldComponent: "controller",
+		log.FieldOperation: "NAAResolution",
+		"normalized_naa":   normalizedNAA,
+	}).Debugf("Resolving NAA ID with normalized value")
 
 	var lastErr error
 	backoff := NAAResolutionInitialBackoff
@@ -177,11 +226,11 @@ func resolveNAAToVolumeID(ctx context.Context, client gopowerstore.Client, naaID
 					log.FieldComponent:  "controller",
 					log.FieldOperation:  "NAAResolution",
 					"resolution_status": "failure",
-					"error_details":     err.Error(),
+					"error_details":     sanitizeAPIError(err),
 				}).Warnf("NAA ID resolution failed (HTTP %d); provisioning without affinity hint", statusCode)
 				return &NAAResolutionResult{
 					Success:       false,
-					FailureReason: err.Error(),
+					FailureReason: sanitizeAPIError(err),
 				}, nil
 			}
 		}
@@ -197,11 +246,11 @@ func resolveNAAToVolumeID(ctx context.Context, client gopowerstore.Client, naaID
 					log.FieldComponent:  "controller",
 					log.FieldOperation:  "NAAResolution",
 					"resolution_status": "failure",
-					"error_details":     ctx.Err().Error(),
+					"error_details":     sanitizeAPIError(ctx.Err()),
 				}).Warnf("NAA ID resolution cancelled during backoff")
 				return &NAAResolutionResult{
 					Success:       false,
-					FailureReason: ctx.Err().Error(),
+					FailureReason: sanitizeAPIError(ctx.Err()),
 				}, nil
 			}
 			backoff *= 2 // Exponential backoff
@@ -212,11 +261,11 @@ func resolveNAAToVolumeID(ctx context.Context, client gopowerstore.Client, naaID
 		log.FieldComponent:  "controller",
 		log.FieldOperation:  "NAAResolution",
 		"resolution_status": "failure",
-		"error_details":     lastErr.Error(),
+		"error_details":     sanitizeAPIError(lastErr),
 	}).Warnf("NAA ID resolution failed after %d attempts; provisioning without affinity hint", NAAResolutionMaxRetries)
 	return &NAAResolutionResult{
 		Success:       false,
-		FailureReason: lastErr.Error(),
+		FailureReason: sanitizeAPIError(lastErr),
 	}, nil
 }
 
@@ -253,7 +302,7 @@ func CheckFirmwareVersion(ctx context.Context, client gopowerstore.Client, array
 			log.FieldComponent: "controller",
 			log.FieldOperation: "FirmwareVersionCheck",
 			log.FieldArrayID:   arrayID,
-			"error_details":    err.Error(),
+			"error_details":    sanitizeAPIError(err),
 		}).Warnf("Firmware version detection failed; multi-appliance NAA resolution disabled")
 		cfg.enabled = false
 		cfg.checkedVersion = true
@@ -337,11 +386,11 @@ func resolveNAAForColocation(ctx context.Context, params map[string]string, clie
 			log.FieldOperation:  "NAAResolution",
 			"pvc_name":          pvcName,
 			"resolution_status": "failure",
-			"error_details":     err.Error(),
+			"error_details":     sanitizeAPIError(err),
 		}).Warnf("NAA resolution error; provisioning without affinity hint")
 		return &NAAResolutionResult{
 			Success:       false,
-			FailureReason: err.Error(),
+			FailureReason: sanitizeAPIError(err),
 		}
 	}
 
@@ -373,7 +422,7 @@ func verifyPlacement(ctx context.Context, client gopowerstore.Client, targetVolu
 			log.FieldOperation:  "PlacementVerification",
 			"target_volume_id":  targetVolumeID,
 			"placement_outcome": "unknown",
-			"error_details":     err.Error(),
+			"error_details":     sanitizeAPIError(err),
 		}).Warnf("Placement verification failed; volume created successfully but placement outcome unknown")
 		return &PlacementVerificationResult{
 			Outcome:           PlacementVerificationFailed,

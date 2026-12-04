@@ -1257,7 +1257,7 @@ var _ = ginkgo.Describe("CSI-Addons Replication", func() {
 				gomega.Expect(res.Ready).To(gomega.BeFalse()) // Resume initiated, sync in progress
 			})
 
-			ginkgo.It("should return OutOfRange when session is in Failed_Over state without force", func() {
+			ginkgo.It("should return Ready false when session is in Failed_Over state without force", func() {
 				req := &csiaddonsreplication.ResyncVolumeRequest{
 					ReplicationSource: &csiaddonsreplication.ReplicationSource{
 						Type: &csiaddonsreplication.ReplicationSource_Volume{
@@ -1276,13 +1276,14 @@ var _ = ginkgo.Describe("CSI-Addons Replication", func() {
 						State: gopowerstore.RsStateFailedOver,
 					}, nil)
 
-				_, err := csiAddonsServer.ResyncVolume(context.Background(), req)
+				res, err := csiAddonsServer.ResyncVolume(context.Background(), req)
 
-				gomega.Expect(err).ToNot(gomega.BeNil())
-				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.OutOfRange))
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).ToNot(gomega.BeNil())
+				gomega.Expect(res.Ready).To(gomega.BeFalse())
 			})
 
-			ginkgo.It("should return OutOfRange when session is Failed_Over and local is Destination even with force=true", func() {
+			ginkgo.It("should return Ready false when session is Failed_Over and local is Destination even with force=true", func() {
 				req := &csiaddonsreplication.ResyncVolumeRequest{
 					ReplicationSource: &csiaddonsreplication.ReplicationSource{
 						Type: &csiaddonsreplication.ReplicationSource_Volume{
@@ -1301,11 +1302,11 @@ var _ = ginkgo.Describe("CSI-Addons Replication", func() {
 						State: gopowerstore.RsStateFailedOver,
 					}, nil)
 
-				_, err := csiAddonsServer.ResyncVolume(context.Background(), req)
+				res, err := csiAddonsServer.ResyncVolume(context.Background(), req)
 
-				gomega.Expect(err).ToNot(gomega.BeNil())
-				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.OutOfRange))
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring("local is Destination"))
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).ToNot(gomega.BeNil())
+				gomega.Expect(res.Ready).To(gomega.BeFalse())
 			})
 
 			ginkgo.It("should return Aborted when failover is in progress", func() {
@@ -1332,7 +1333,7 @@ var _ = ginkgo.Describe("CSI-Addons Replication", func() {
 				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Aborted))
 			})
 
-			ginkgo.It("should return OutOfRange when session is Failed_Over and local is Destination", func() {
+			ginkgo.It("should return Ready false when session is Failed_Over and local is Destination", func() {
 				req := &csiaddonsreplication.ResyncVolumeRequest{
 					ReplicationSource: &csiaddonsreplication.ReplicationSource{
 						Type: &csiaddonsreplication.ReplicationSource_Volume{
@@ -1350,11 +1351,11 @@ var _ = ginkgo.Describe("CSI-Addons Replication", func() {
 						State: gopowerstore.RsStateFailedOver,
 					}, nil)
 
-				_, err := csiAddonsServer.ResyncVolume(context.Background(), req)
+				res, err := csiAddonsServer.ResyncVolume(context.Background(), req)
 
-				gomega.Expect(err).ToNot(gomega.BeNil())
-				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.OutOfRange))
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring("local is Destination"))
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).ToNot(gomega.BeNil())
+				gomega.Expect(res.Ready).To(gomega.BeFalse())
 			})
 
 			ginkgo.It("should execute Sync when force=true on unexpected state", func() {
@@ -1527,8 +1528,9 @@ var _ = ginkgo.Describe("CSI-Addons Replication", func() {
 				// Mock: Get replication session - in OK state
 				clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validBaseVolID).Return(
 					gopowerstore.ReplicationSession{
-						ID:    validSessionID,
-						State: gopowerstore.RsStateOk,
+						ID:                validSessionID,
+						State:             gopowerstore.RsStateOk,
+						LastSyncTimestamp: "2024-01-15T10:30:00Z",
 					}, nil)
 
 				res, err := csiAddonsServer.GetVolumeReplicationInfo(context.Background(), req)
@@ -1540,7 +1542,7 @@ var _ = ginkgo.Describe("CSI-Addons Replication", func() {
 				gomega.Expect(res.StatusMessage).ToNot(gomega.BeEmpty())
 			})
 
-			ginkgo.It("should return DEGRADED status and no LastSyncTime when session is synchronizing", func() {
+			ginkgo.It("should return DEGRADED status and LastSyncTime when session is synchronizing", func() {
 				req := &csiaddonsreplication.GetVolumeReplicationInfoRequest{
 					ReplicationSource: &csiaddonsreplication.ReplicationSource{
 						Type: &csiaddonsreplication.ReplicationSource_Volume{
@@ -1552,15 +1554,16 @@ var _ = ginkgo.Describe("CSI-Addons Replication", func() {
 				// Mock: Get replication session - synchronizing
 				clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validBaseVolID).Return(
 					gopowerstore.ReplicationSession{
-						ID:    validSessionID,
-						State: gopowerstore.RsStateSynchronizing,
+						ID:                validSessionID,
+						State:             gopowerstore.RsStateSynchronizing,
+						LastSyncTimestamp: "2024-01-15T10:30:00Z",
 					}, nil)
 
 				res, err := csiAddonsServer.GetVolumeReplicationInfo(context.Background(), req)
 
 				gomega.Expect(err).To(gomega.BeNil())
 				gomega.Expect(res).ToNot(gomega.BeNil())
-				gomega.Expect(res.LastSyncTime).To(gomega.BeNil())
+				gomega.Expect(res.LastSyncTime).ToNot(gomega.BeNil())
 				gomega.Expect(res.Status).To(gomega.Equal(csiaddonsreplication.GetVolumeReplicationInfoResponse_DEGRADED))
 				gomega.Expect(res.StatusMessage).ToNot(gomega.BeEmpty())
 			})
@@ -1577,8 +1580,9 @@ var _ = ginkgo.Describe("CSI-Addons Replication", func() {
 				// Mock: Get replication session - failed over
 				clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validBaseVolID).Return(
 					gopowerstore.ReplicationSession{
-						ID:    validSessionID,
-						State: gopowerstore.RsStateFailedOver,
+						ID:                validSessionID,
+						State:             gopowerstore.RsStateFailedOver,
+						LastSyncTimestamp: "2024-01-15T10:30:00Z",
 					}, nil)
 
 				res, err := csiAddonsServer.GetVolumeReplicationInfo(context.Background(), req)
@@ -1606,6 +1610,32 @@ var _ = ginkgo.Describe("CSI-Addons Replication", func() {
 
 				gomega.Expect(err).ToNot(gomega.BeNil())
 				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.FailedPrecondition))
+			})
+
+			ginkgo.It("should return nil LastSyncTime when LastSyncTimestamp is empty", func() {
+				req := &csiaddonsreplication.GetVolumeReplicationInfoRequest{
+					ReplicationSource: &csiaddonsreplication.ReplicationSource{
+						Type: &csiaddonsreplication.ReplicationSource_Volume{
+							Volume: &csiaddonsreplication.ReplicationSource_VolumeSource{VolumeId: validBlockVolumeID},
+						},
+					},
+				}
+
+				// Mock: Get replication session with empty LastSyncTimestamp
+				clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validBaseVolID).Return(
+					gopowerstore.ReplicationSession{
+						ID:                validSessionID,
+						State:             gopowerstore.RsStateOk,
+						LastSyncTimestamp: "",
+					}, nil)
+
+				res, err := csiAddonsServer.GetVolumeReplicationInfo(context.Background(), req)
+
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).ToNot(gomega.BeNil())
+				gomega.Expect(res.LastSyncTime).To(gomega.BeNil())
+				gomega.Expect(res.Status).To(gomega.Equal(csiaddonsreplication.GetVolumeReplicationInfoResponse_HEALTHY))
+				gomega.Expect(res.StatusMessage).ToNot(gomega.BeEmpty())
 			})
 		})
 
@@ -2614,11 +2644,73 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 			// Mock orphan RR cleanup: no orphaned rule found
 			clientMock.On("GetReplicationRuleByName", mock.Anything, "rr-test-vg").Return(
 				gopowerstore.ReplicationRule{}, gopowerstore.NewNotFoundError())
+			clientMock.On("GetProtectionPolicyByName", mock.Anything, "pp-test-vg").Return(
+				gopowerstore.ProtectionPolicy{}, gopowerstore.NewNotFoundError())
 
 			resp, err := csiAddonsServer.disableVolumeReplicationForVolumeGroup(context.Background(), validGroupID)
 
 			gomega.Expect(err).To(gomega.BeNil())
 			gomega.Expect(resp).ToNot(gomega.BeNil())
+		})
+
+		ginkgo.It("should delete orphaned RR and then the protection policy when VG has no protection policy ID", func() {
+			clientMock.On("GetVolumeGroup", mock.Anything, validGroupID).Return(
+				gopowerstore.VolumeGroup{ID: validGroupID, Name: "test-vg", ProtectionPolicyID: ""}, nil)
+			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).Return(
+				gopowerstore.ReplicationSession{}, gopowerstore.NewNotFoundError())
+			clientMock.On("GetReplicationRuleByName", mock.Anything, "rr-test-vg").Return(
+				gopowerstore.ReplicationRule{ID: "rr-id"}, nil)
+			clientMock.On("DeleteReplicationRule", mock.Anything, "rr-id").Return(
+				gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("GetProtectionPolicyByName", mock.Anything, "pp-test-vg").Return(
+				gopowerstore.ProtectionPolicy{ID: "pp-id", Volumes: []gopowerstore.Volume{{ID: "vol-1"}}}, nil)
+			clientMock.On("ModifyVolume", mock.Anything, mock.Anything, "vol-1").Return(
+				gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteProtectionPolicy", mock.Anything, "pp-id").Return(
+				gopowerstore.EmptyResponse(""), nil)
+
+			resp, err := csiAddonsServer.disableVolumeReplicationForVolumeGroup(context.Background(), validGroupID)
+
+			gomega.Expect(err).To(gomega.BeNil())
+			gomega.Expect(resp).ToNot(gomega.BeNil())
+			clientMock.AssertCalled(ginkgo.GinkgoT(), "DeleteReplicationRule", mock.Anything, "rr-id")
+			clientMock.AssertCalled(ginkgo.GinkgoT(), "DeleteProtectionPolicy", mock.Anything, "pp-id")
+		})
+
+		ginkgo.It("should fail when looking up the orphaned protection policy fails", func() {
+			clientMock.On("GetVolumeGroup", mock.Anything, validGroupID).Return(
+				gopowerstore.VolumeGroup{ID: validGroupID, Name: "test-vg", ProtectionPolicyID: ""}, nil)
+			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).Return(
+				gopowerstore.ReplicationSession{}, gopowerstore.NewNotFoundError())
+			clientMock.On("GetReplicationRuleByName", mock.Anything, "rr-test-vg").Return(
+				gopowerstore.ReplicationRule{}, gopowerstore.NewNotFoundError())
+			clientMock.On("GetProtectionPolicyByName", mock.Anything, "pp-test-vg").Return(
+				gopowerstore.ProtectionPolicy{}, errors.New("pp lookup error"))
+
+			resp, err := csiAddonsServer.disableVolumeReplicationForVolumeGroup(context.Background(), validGroupID)
+
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(err).ToNot(gomega.BeNil())
+			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Internal))
+		})
+
+		ginkgo.It("should fail when deleting the orphaned protection policy fails", func() {
+			clientMock.On("GetVolumeGroup", mock.Anything, validGroupID).Return(
+				gopowerstore.VolumeGroup{ID: validGroupID, Name: "test-vg", ProtectionPolicyID: ""}, nil)
+			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).Return(
+				gopowerstore.ReplicationSession{}, gopowerstore.NewNotFoundError())
+			clientMock.On("GetReplicationRuleByName", mock.Anything, "rr-test-vg").Return(
+				gopowerstore.ReplicationRule{}, gopowerstore.NewNotFoundError())
+			clientMock.On("GetProtectionPolicyByName", mock.Anything, "pp-test-vg").Return(
+				gopowerstore.ProtectionPolicy{ID: "pp-id"}, nil)
+			clientMock.On("DeleteProtectionPolicy", mock.Anything, "pp-id").Return(
+				gopowerstore.EmptyResponse(""), errors.New("delete pp error"))
+
+			resp, err := csiAddonsServer.disableVolumeReplicationForVolumeGroup(context.Background(), validGroupID)
+
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(err).ToNot(gomega.BeNil())
+			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Internal))
 		})
 
 		ginkgo.It("should succeed when destination VG and removeMembersFromVolumeGroup succeeds", func() {
@@ -2749,6 +2841,54 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 			gomega.Expect(resp).ToNot(gomega.BeNil())
 		})
 
+		ginkgo.It("should fail without deleting the destination VG when its protection policy cannot be cleared", func() {
+			clientMock.On("GetVolumeGroup", mock.Anything, validGroupID).Return(
+				gopowerstore.VolumeGroup{
+					ID:                       validGroupID,
+					Name:                     "test-vg",
+					IsReplicationDestination: true,
+					ProtectionPolicyID:       validPolicyID,
+				}, nil)
+			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).Return(
+				gopowerstore.ReplicationSession{}, gopowerstore.NewNotFoundError())
+			clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, validGroupID, mock.Anything).Return(
+				gopowerstore.EmptyResponse(""), errors.New("clear failed"))
+
+			_, err := csiAddonsServer.disableVolumeReplicationForVolumeGroup(context.Background(), validGroupID)
+
+			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Internal))
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("failed to clear protection policy"))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+		})
+
+		ginkgo.It("should continue when clearing a volume's protection policy fails", func() {
+			clearErr := errors.New("modify failed")
+			clientMock.On("ModifyVolume", mock.Anything, mock.AnythingOfType("*gopowerstore.VolumeModify"), "vol-1").Return(
+				gopowerstore.EmptyResponse(""), clearErr)
+			clientMock.On("ModifyVolume", mock.Anything, mock.AnythingOfType("*gopowerstore.VolumeModify"), "vol-2").Return(
+				gopowerstore.EmptyResponse(""), nil)
+
+			clearProtectionPolicyFromVolumes(context.Background(), clientMock, []gopowerstore.Volume{{ID: "vol-1"}, {ID: "vol-2"}})
+
+			clientMock.AssertCalled(ginkgo.GinkgoT(), "ModifyVolume", mock.Anything, mock.Anything, "vol-2")
+		})
+
+		ginkgo.It("should treat an already-deleted protection policy as success", func() {
+			clientMock.On("DeleteProtectionPolicy", mock.Anything, validPolicyID).Return(
+				gopowerstore.EmptyResponse(""), gopowerstore.NewNotFoundError())
+
+			gomega.Expect(deleteProtectionPolicy(context.Background(), clientMock, validPolicyID)).To(gomega.Succeed())
+		})
+
+		ginkgo.It("should treat an already-deleted replication rule as success", func() {
+			clientMock.On("DeleteReplicationRule", mock.Anything, validRuleID).Return(
+				gopowerstore.EmptyResponse(""), gopowerstore.NewNotFoundError())
+
+			err := deleteReplicationRuleIfUnused(context.Background(), clientMock, validRuleID, gopowerstore.ReplicationRule{ID: validRuleID})
+
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		})
+
 		ginkgo.It("should fail when GetProtectionPolicy fails", func() {
 			clientMock.On("GetVolumeGroup", mock.Anything, validGroupID).Return(
 				gopowerstore.VolumeGroup{
@@ -2851,7 +2991,7 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 
 			// Mock pause failure: GetReplicationSessionByLocalResourceID returns error
 			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).Return(
-				gopowerstore.ReplicationSession{}, errors.New("session not found"))
+				gopowerstore.ReplicationSession{}, gopowerstore.NewNotFoundError())
 
 			clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, validGroupID, mock.Anything).Return(
 				gopowerstore.EmptyResponse(""), nil)
@@ -2870,6 +3010,23 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 
 			gomega.Expect(err).To(gomega.BeNil())
 			gomega.Expect(resp).ToNot(gomega.BeNil())
+		})
+
+		ginkgo.It("should return Unavailable and change nothing when the session lookup fails with a non-NotFound error", func() {
+			clientMock.On("GetVolumeGroup", mock.Anything, validGroupID).Return(
+				gopowerstore.VolumeGroup{
+					ID:                       validGroupID,
+					Name:                     "test-vg",
+					IsReplicationDestination: true,
+				}, nil)
+			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).Return(
+				gopowerstore.ReplicationSession{}, errors.New("connection reset"))
+
+			resp, err := csiAddonsServer.disableVolumeReplicationForVolumeGroup(context.Background(), validGroupID)
+
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Unavailable))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
 		})
 
 		ginkgo.It("should succeed even when ModifyVolumeGroup (unassign policy) fails", func() {
@@ -3119,8 +3276,8 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 			clientMock.AssertCalled(ginkgo.GinkgoT(), "DeleteProtectionPolicy", mock.Anything, validPolicyID)
 		})
 
-		ginkgo.It("should return OutOfRange when destination VG has active session", func() {
-			// Test that destination VG with active session returns OutOfRange to indicate operation not allowed in current state
+		ginkgo.It("should return success without cleanup when destination VG has active session", func() {
+			// Test that destination VG with active session returns success, actual cleanup is deferred
 			clientMock.On("GetVolumeGroup", mock.Anything, validGroupID).Return(
 				gopowerstore.VolumeGroup{
 					ID:                       validGroupID,
@@ -3137,12 +3294,12 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 					Role:  string(gopowerstore.ReplicationRoleDestination),
 				}, nil)
 
-			_, err := csiAddonsServer.disableVolumeReplicationForVolumeGroup(context.Background(), validGroupID)
+			resp, err := csiAddonsServer.disableVolumeReplicationForVolumeGroup(context.Background(), validGroupID)
 
-			// Should return OutOfRange error (operation not allowed in current state)
-			gomega.Expect(err).ToNot(gomega.BeNil())
-			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.OutOfRange))
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("retry after source-side cleanup"))
+			// Should succeed as a no-op: cleanup is pending on the source side
+			gomega.Expect(err).To(gomega.BeNil())
+			gomega.Expect(resp).ToNot(gomega.BeNil())
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
 		})
 
 		ginkgo.It("should use session role when it contradicts VG flag", func() {
@@ -3163,12 +3320,12 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 					Role:  string(gopowerstore.ReplicationRoleDestination), // But session says Destination!
 				}, nil)
 
-			_, err := csiAddonsServer.disableVolumeReplicationForVolumeGroup(context.Background(), validGroupID)
+			resp, err := csiAddonsServer.disableVolumeReplicationForVolumeGroup(context.Background(), validGroupID)
 
-			// Should return OutOfRange (destination path) despite VG flag saying source
-			gomega.Expect(err).ToNot(gomega.BeNil())
-			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.OutOfRange))
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("retry after source-side cleanup"))
+			// Destination path (no cleanup, success) despite VG flag saying source
+			gomega.Expect(err).To(gomega.BeNil())
+			gomega.Expect(resp).ToNot(gomega.BeNil())
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
 		})
 	})
 
@@ -4409,7 +4566,7 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 			gomega.Expect(err).ToNot(gomega.BeNil())
 		})
 
-		ginkgo.It("should return OutOfRange when FailedOver, Destination role, even with force=true", func() {
+		ginkgo.It("should return Ready false when FailedOver, Destination role, even with force=true", func() {
 			req := &csiaddonsreplication.ResyncVolumeRequest{
 				ReplicationSource: &csiaddonsreplication.ReplicationSource{
 					Type: &csiaddonsreplication.ReplicationSource_Volumegroup{
@@ -4434,14 +4591,14 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 					Role:  string(gopowerstore.ReplicationRoleDestination),
 				}, nil)
 
-			_, err := csiAddonsServer.resyncVolumeForVolumeGroup(context.Background(), req)
+			res, err := csiAddonsServer.resyncVolumeForVolumeGroup(context.Background(), req)
 
-			gomega.Expect(err).ToNot(gomega.BeNil())
-			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.OutOfRange))
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("local is Destination"))
+			gomega.Expect(err).To(gomega.BeNil())
+			gomega.Expect(res).ToNot(gomega.BeNil())
+			gomega.Expect(res.Ready).To(gomega.BeFalse())
 		})
 
-		ginkgo.It("should return OutOfRange when FailedOver, Destination role, and force=false", func() {
+		ginkgo.It("should return Ready false when FailedOver, Destination role, and force=false", func() {
 			req := &csiaddonsreplication.ResyncVolumeRequest{
 				ReplicationSource: &csiaddonsreplication.ReplicationSource{
 					Type: &csiaddonsreplication.ReplicationSource_Volumegroup{
@@ -4466,11 +4623,11 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 					Role:  string(gopowerstore.ReplicationRoleDestination),
 				}, nil)
 
-			_, err := csiAddonsServer.resyncVolumeForVolumeGroup(context.Background(), req)
+			res, err := csiAddonsServer.resyncVolumeForVolumeGroup(context.Background(), req)
 
-			gomega.Expect(err).ToNot(gomega.BeNil())
-			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.OutOfRange))
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("local is Destination"))
+			gomega.Expect(err).To(gomega.BeNil())
+			gomega.Expect(res).ToNot(gomega.BeNil())
+			gomega.Expect(res.Ready).To(gomega.BeFalse())
 		})
 
 		ginkgo.It("should fail with Aborted when state is FailingOver", func() {
@@ -4766,13 +4923,15 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.NotFound))
 		})
 
-		ginkgo.It("should fail when targetArray not found in arrays", func() {
+		ginkgo.It("should fail when the volumes belong to an array that is not configured", func() {
+			// The target array is no longer required when the volumes are on the source array, so the
+			// not-found case is a volume on an array that is neither configured nor the target array.
 			req := &volumegrouprpc.CreateVolumeGroupRequest{
 				Name:      "vgrcontent-test-vg",
-				VolumeIds: []string{validBlockVolumeID},
+				VolumeIds: []string{validBaseVolID + "/non-existent-array/scsi"},
 				Parameters: map[string]string{
 					sourceArrayParameter:     firstValidID,
-					targetArrayParameter:     "non-existent-array",
+					targetArrayParameter:     secondValidID,
 					targetArrayNameParameter: validRemoteSystemName,
 				},
 			}
@@ -5332,9 +5491,10 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 				gopowerstore.VolumeGroup{ID: validGroupID, Name: defaultVGPrefix + "-vg"}, nil)
 			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).Return(
 				gopowerstore.ReplicationSession{
-					ID:    validSessionID,
-					State: gopowerstore.RsStateOk,
-					Role:  string(gopowerstore.ReplicationRoleSource),
+					ID:                validSessionID,
+					State:             gopowerstore.RsStateOk,
+					Role:              string(gopowerstore.ReplicationRoleSource),
+					LastSyncTimestamp: "2024-01-15T10:30:00Z",
 				}, nil)
 
 			resp, err := csiAddonsServer.getVolumeReplicationInfoForVolumeGroup(context.Background(), validGroupID)
@@ -5349,9 +5509,10 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 				gopowerstore.VolumeGroup{ID: validGroupID, Name: defaultVGPrefix + "-vg"}, nil)
 			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).Return(
 				gopowerstore.ReplicationSession{
-					ID:    validSessionID,
-					State: gopowerstore.RsStateFailedOver,
-					Role:  string(gopowerstore.ReplicationRoleDestination),
+					ID:                validSessionID,
+					State:             gopowerstore.RsStateFailedOver,
+					Role:              string(gopowerstore.ReplicationRoleDestination),
+					LastSyncTimestamp: "2024-01-15T10:30:00Z",
 				}, nil)
 
 			resp, err := csiAddonsServer.getVolumeReplicationInfoForVolumeGroup(context.Background(), validGroupID)
@@ -5366,14 +5527,33 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 				gopowerstore.VolumeGroup{ID: validGroupID, Name: defaultVGPrefix + "-vg"}, nil)
 			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).Return(
 				gopowerstore.ReplicationSession{
-					ID:    validSessionID,
-					State: gopowerstore.RsStateSynchronizing,
+					ID:                validSessionID,
+					State:             gopowerstore.RsStateSynchronizing,
+					LastSyncTimestamp: "2024-01-15T10:30:00Z",
 				}, nil)
 
 			resp, err := csiAddonsServer.getVolumeReplicationInfoForVolumeGroup(context.Background(), validGroupID)
 
 			gomega.Expect(err).To(gomega.BeNil())
 			gomega.Expect(resp).ToNot(gomega.BeNil())
+			gomega.Expect(resp.LastSyncTime).ToNot(gomega.BeNil())
+		})
+
+		ginkgo.It("should return nil LastSyncTime when LastSyncTimestamp is empty", func() {
+			clientMock.On("GetVolumeGroup", mock.Anything, validGroupID).Return(
+				gopowerstore.VolumeGroup{ID: validGroupID, Name: defaultVGPrefix + "-vg"}, nil)
+			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).Return(
+				gopowerstore.ReplicationSession{
+					ID:                validSessionID,
+					State:             gopowerstore.RsStateOk,
+					LastSyncTimestamp: "",
+				}, nil)
+
+			resp, err := csiAddonsServer.getVolumeReplicationInfoForVolumeGroup(context.Background(), validGroupID)
+
+			gomega.Expect(err).To(gomega.BeNil())
+			gomega.Expect(resp).ToNot(gomega.BeNil())
+			gomega.Expect(resp.LastSyncTime).To(gomega.BeNil())
 		})
 
 		ginkgo.It("should return info for failing over replication session", func() {
@@ -6269,7 +6449,7 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 	})
 
 	ginkgo.Describe("disableBlockReplication - additional paths", func() {
-		ginkgo.It("should return OutOfRange when role is Destination with active non-FailedOver session", func() {
+		ginkgo.It("should return success without cleanup when role is Destination with active non-FailedOver session", func() {
 			setVariables()
 			csiAddonsServer := NewCSIAddonsReplicationServer(ctrlSvc)
 
@@ -6289,10 +6469,11 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 				},
 			}
 
-			_, err := csiAddonsServer.DisableVolumeReplication(context.Background(), req)
+			resp, err := csiAddonsServer.DisableVolumeReplication(context.Background(), req)
 
-			gomega.Expect(err).ToNot(gomega.BeNil())
-			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.OutOfRange))
+			// Destination with an active session is a no-op: cleanup is pending on the source side
+			gomega.Expect(err).To(gomega.BeNil())
+			gomega.Expect(resp).ToNot(gomega.BeNil())
 		})
 
 		ginkgo.It("should return success when no replication session exists (idempotent)", func() {
@@ -6984,6 +7165,8 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 			// Mock orphan RR cleanup: no orphaned rule found
 			clientMock.On("GetReplicationRuleByName", mock.Anything, mock.Anything).Return(
 				gopowerstore.ReplicationRule{}, gopowerstore.NewNotFoundError())
+			clientMock.On("GetProtectionPolicyByName", mock.Anything, mock.Anything).Return(
+				gopowerstore.ProtectionPolicy{}, gopowerstore.NewNotFoundError())
 
 			req := &csiaddonsreplication.DisableVolumeReplicationRequest{
 				ReplicationSource: vgReplicationSource,
@@ -7107,6 +7290,277 @@ var _ = ginkgo.Describe("Helper Functions", func() {
 
 			gomega.Expect(err).ToNot(gomega.BeNil())
 			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
+		})
+	})
+})
+
+var _ = ginkgo.Describe("deleteReplicationTargetVolumeGroup", func() {
+	const (
+		targetVGID   = "target-vg-id"
+		targetPPID   = "target-pp-id"
+		targetSessID = "target-session-id"
+	)
+
+	var (
+		testArray *array.PowerStoreArray
+		origErr   error
+		targetVG  gopowerstore.VolumeGroup
+	)
+
+	vgsOf := func(vgs ...gopowerstore.VolumeGroup) gopowerstore.VolumeGroups {
+		return gopowerstore.VolumeGroups{VolumeGroup: vgs}
+	}
+
+	ginkgo.BeforeEach(func() {
+		setVariables()
+		testArray = &array.PowerStoreArray{Client: clientMock, GlobalID: "test-array-id"}
+		origErr = errors.New("cannot remove members from destination volume group")
+		targetVG = gopowerstore.VolumeGroup{
+			ID:                 targetVGID,
+			Name:               "tw-uid-" + validClusterName + "-Five_Minutes",
+			ProtectionPolicyID: targetPPID,
+		}
+		clientMock.On("GetCluster", mock.Anything).Return(gopowerstore.Cluster{Name: validClusterName}, nil)
+		refetched := targetVG
+		refetched.IsReplicationDestination = true
+		clientMock.On("GetVolumeGroup", mock.Anything, targetVGID).Return(refetched, nil)
+	})
+
+	ginkgo.Context("when the volume group should not be cleaned up", func() {
+		ginkgo.It("returns the original error when there are no volume groups", func() {
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(), origErr)
+
+			gomega.Expect(err).To(gomega.Equal(origErr))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+		})
+
+		ginkgo.It("returns the original error when there are multiple volume groups", func() {
+			other := targetVG
+			other.ID = "other-vg-id"
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG, other), origErr)
+
+			gomega.Expect(err).To(gomega.Equal(origErr))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "GetReplicationSessionByLocalResourceID", mock.Anything, mock.Anything)
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+		})
+
+		ginkgo.It("returns the original error when the name does not contain the cluster name", func() {
+			targetVG.Name = "tw-uid-someOtherCluster-Five_Minutes"
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).To(gomega.Equal(origErr))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "GetReplicationSessionByLocalResourceID", mock.Anything, mock.Anything)
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteProtectionPolicy", mock.Anything, mock.Anything)
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+		})
+
+		ginkgo.It("returns the original error when the cluster lookup fails", func() {
+			clientMock.ExpectedCalls = nil
+			clientMock.On("GetCluster", mock.Anything).Return(gopowerstore.Cluster{}, errors.New("cluster lookup failed"))
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).To(gomega.Equal(origErr))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+		})
+
+		ginkgo.It("returns the original error when the volume group refetch fails", func() {
+			clientMock.ExpectedCalls = nil
+			clientMock.On("GetCluster", mock.Anything).Return(gopowerstore.Cluster{Name: validClusterName}, nil)
+			clientMock.On("GetVolumeGroup", mock.Anything, targetVGID).Return(gopowerstore.VolumeGroup{}, errors.New("refetch failed"))
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).To(gomega.Equal(origErr))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+		})
+
+		ginkgo.It("returns the original error when the refetched volume group is not a replication destination", func() {
+			clientMock.ExpectedCalls = nil
+			clientMock.On("GetCluster", mock.Anything).Return(gopowerstore.Cluster{Name: validClusterName}, nil)
+			clientMock.On("GetVolumeGroup", mock.Anything, targetVGID).Return(targetVG, nil)
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).To(gomega.Equal(origErr))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "GetReplicationSessionByLocalResourceID", mock.Anything, mock.Anything)
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+		})
+
+		ginkgo.It("fails without changing anything while the replication session is still active", func() {
+			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, targetVGID).Return(
+				gopowerstore.ReplicationSession{ID: targetSessID, State: gopowerstore.RsStateOk, Role: string(gopowerstore.ReplicationRoleDestination)}, nil)
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).To(gomega.HaveOccurred())
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring(targetSessID))
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("still active"))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "UpdateVolumeGroupProtectionPolicy", mock.Anything, mock.Anything, mock.Anything)
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteProtectionPolicy", mock.Anything, mock.Anything)
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+		})
+
+		ginkgo.It("fails when the replication session lookup fails", func() {
+			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, targetVGID).Return(
+				gopowerstore.ReplicationSession{}, errors.New("lookup failed"))
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).To(gomega.HaveOccurred())
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("failed to look up replication session"))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "UpdateVolumeGroupProtectionPolicy", mock.Anything, mock.Anything, mock.Anything)
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+		})
+	})
+
+	ginkgo.Context("when the replication session has been terminated", func() {
+		ginkgo.BeforeEach(func() {
+			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, targetVGID).Return(
+				gopowerstore.ReplicationSession{}, gopowerstore.NewNotFoundError())
+		})
+
+		ginkgo.It("clears and deletes the protection policy and then deletes the volume group", func() {
+			clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, targetVGID, &gopowerstore.VolumeGroupChangePolicy{ProtectionPolicyID: ""}).Return(
+				gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteProtectionPolicy", mock.Anything, targetPPID).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteVolumeGroup", mock.Anything, targetVGID).Return(gopowerstore.EmptyResponse(""), nil)
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			clientMock.AssertCalled(ginkgo.GinkgoT(), "DeleteProtectionPolicy", mock.Anything, targetPPID)
+			clientMock.AssertCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, targetVGID)
+		})
+
+		ginkgo.It("clears the protection policy from each volume of the volume group", func() {
+			clientMock.ExpectedCalls = nil
+			clientMock.On("GetCluster", mock.Anything).Return(gopowerstore.Cluster{Name: validClusterName}, nil)
+			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, targetVGID).Return(
+				gopowerstore.ReplicationSession{}, gopowerstore.NewNotFoundError())
+			withVols := targetVG
+			withVols.IsReplicationDestination = true
+			withVols.Volumes = []gopowerstore.Volume{{ID: "vol-1"}, {ID: "vol-2"}}
+			clientMock.On("GetVolumeGroup", mock.Anything, targetVGID).Return(withVols, nil)
+			clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, targetVGID, mock.Anything).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("ModifyVolume", mock.Anything, mock.MatchedBy(func(m *gopowerstore.VolumeModify) bool {
+				return m.ProtectionPolicyID != nil && *m.ProtectionPolicyID == ""
+			}), mock.Anything).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteProtectionPolicy", mock.Anything, targetPPID).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteVolumeGroup", mock.Anything, targetVGID).Return(gopowerstore.EmptyResponse(""), nil)
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			clientMock.AssertCalled(ginkgo.GinkgoT(), "ModifyVolume", mock.Anything, mock.Anything, "vol-1")
+			clientMock.AssertCalled(ginkgo.GinkgoT(), "ModifyVolume", mock.Anything, mock.Anything, "vol-2")
+		})
+
+		ginkgo.It("fails without deleting anything when a volume's protection policy cannot be cleared", func() {
+			clientMock.ExpectedCalls = nil
+			clientMock.On("GetCluster", mock.Anything).Return(gopowerstore.Cluster{Name: validClusterName}, nil)
+			clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, targetVGID).Return(
+				gopowerstore.ReplicationSession{}, gopowerstore.NewNotFoundError())
+			withVols := targetVG
+			withVols.IsReplicationDestination = true
+			withVols.Volumes = []gopowerstore.Volume{{ID: "vol-1"}}
+			clientMock.On("GetVolumeGroup", mock.Anything, targetVGID).Return(withVols, nil)
+			clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, targetVGID, mock.Anything).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("ModifyVolume", mock.Anything, mock.Anything, "vol-1").Return(gopowerstore.EmptyResponse(""), errors.New("modify failed"))
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).To(gomega.HaveOccurred())
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("failed to clear protection policy from volume"))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteProtectionPolicy", mock.Anything, mock.Anything)
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+		})
+
+		ginkgo.It("matches a name that merely contains the cluster name", func() {
+			targetVG.Name = "prefix-" + validClusterName + "-suffix"
+			clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, targetVGID, mock.Anything).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteProtectionPolicy", mock.Anything, targetPPID).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteVolumeGroup", mock.Anything, targetVGID).Return(gopowerstore.EmptyResponse(""), nil)
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		})
+
+		ginkgo.It("fails without deleting anything when the protection policy cannot be cleared", func() {
+			clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, targetVGID, mock.Anything).Return(
+				gopowerstore.EmptyResponse(""), errors.New("clear failed"))
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).To(gomega.HaveOccurred())
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("failed to clear protection policy"))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteProtectionPolicy", mock.Anything, mock.Anything)
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+		})
+
+		ginkgo.It("continues when the protection policy is already deleted", func() {
+			clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, targetVGID, mock.Anything).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteProtectionPolicy", mock.Anything, targetPPID).Return(gopowerstore.EmptyResponse(""), gopowerstore.NewNotFoundError())
+			clientMock.On("DeleteVolumeGroup", mock.Anything, targetVGID).Return(gopowerstore.EmptyResponse(""), nil)
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			clientMock.AssertCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, targetVGID)
+		})
+
+		ginkgo.It("fails without deleting the volume group when the protection policy cannot be deleted", func() {
+			clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, targetVGID, mock.Anything).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteProtectionPolicy", mock.Anything, targetPPID).Return(gopowerstore.EmptyResponse(""), errors.New("policy in use"))
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).To(gomega.HaveOccurred())
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("failed to delete protection policy"))
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("policy in use"))
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+		})
+
+		ginkgo.It("succeeds when the volume group is already deleted", func() {
+			clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, targetVGID, mock.Anything).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteProtectionPolicy", mock.Anything, targetPPID).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteVolumeGroup", mock.Anything, targetVGID).Return(gopowerstore.EmptyResponse(""), gopowerstore.NewNotFoundError())
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		})
+
+		ginkgo.It("fails when the volume group cannot be deleted", func() {
+			clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, targetVGID, mock.Anything).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteProtectionPolicy", mock.Anything, targetPPID).Return(gopowerstore.EmptyResponse(""), nil)
+			clientMock.On("DeleteVolumeGroup", mock.Anything, targetVGID).Return(gopowerstore.EmptyResponse(""), errors.New("delete failed"))
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).To(gomega.HaveOccurred())
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("failed to delete replication target volume group"))
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("delete failed"))
+		})
+
+		ginkgo.It("skips the policy steps and only deletes the volume group when it has no protection policy", func() {
+			targetVG.ProtectionPolicyID = ""
+			clientMock.ExpectedCalls = nil
+			clientMock.On("GetCluster", mock.Anything).Return(gopowerstore.Cluster{Name: validClusterName}, nil)
+			noPolicy := targetVG
+			noPolicy.IsReplicationDestination = true
+			clientMock.On("GetVolumeGroup", mock.Anything, targetVGID).Return(noPolicy, nil)
+			clientMock.On("DeleteVolumeGroup", mock.Anything, targetVGID).Return(gopowerstore.EmptyResponse(""), nil)
+
+			err := deleteReplicationTargetVolumeGroup(context.Background(), testArray, vgsOf(targetVG), origErr)
+
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "GetReplicationSessionByLocalResourceID", mock.Anything, mock.Anything)
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "UpdateVolumeGroupProtectionPolicy", mock.Anything, mock.Anything, mock.Anything)
+			clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteProtectionPolicy", mock.Anything, mock.Anything)
 		})
 	})
 })

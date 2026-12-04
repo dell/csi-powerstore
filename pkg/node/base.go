@@ -26,6 +26,7 @@ import (
 	"net"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -47,6 +48,9 @@ const (
 	dev                         = "/dev/"
 	defaultNodeNamePrefix       = "csi-node"
 	defaultNodeChrootPath       = "/noderoot"
+	csiPluginsPathMarker        = "/plugins/kubernetes.io/csi/"
+	deletedDeviceSuffix         = "/deleted"
+	deletedDeviceKernelSuffix   = " (deleted)"
 
 	// default opts values
 	defaultTmpDir = "tmp"
@@ -101,6 +105,8 @@ func getNodeOptions() Opts {
 		opts.NodeNamePrefix = defaultNodeNamePrefix
 	}
 
+	opts.ZoneTopologyKey = identifiers.GetZoneTopologyKey()
+
 	if kubeNodeName, ok := csictx.LookupEnv(ctx, identifiers.EnvKubeNodeName); ok {
 		opts.KubeNodeName = kubeNodeName
 	}
@@ -112,6 +118,7 @@ func getNodeOptions() Opts {
 	if opts.NodeChrootPath == "" {
 		opts.NodeChrootPath = defaultNodeChrootPath
 	}
+	opts.NVMeCLIPath = getNVMeCLIPath(ctx)
 
 	if maxVolumesPerNodeStr, ok := csictx.LookupEnv(ctx, identifiers.EnvMaxVolumesPerNode); ok {
 		maxVolumesPerNode, err := strconv.ParseInt(maxVolumesPerNodeStr, 10, 64)
@@ -224,7 +231,7 @@ func getStagedDev(ctx context.Context, stagePath string, fs fs.Interface) (strin
 	if sourceDev == "devtmpfs" || sourceDev == "udev" {
 		sourceDev = mountInfo.Source
 	}
-	return sourceDev, nil
+	return normalizeDevicePath(sourceDev), nil
 }
 
 func getStagingPath(ctx context.Context, sp string, volID string) (string, string) {
@@ -245,13 +252,74 @@ func getRemnantTargetMounts(ctx context.Context, target string, fs fs.Interface)
 		return targetMounts, false, status.Error(codes.Internal, "could not reliably determine existing mount status")
 	}
 	for _, mount := range mounts {
-		if strings.Contains(mount.Path, target) {
+		if isRemnantTargetMount(mount.Path, target) {
 			targetMounts = append(targetMounts, mount)
 			log.WithContext(ctx).Infof("matching remnantTargetMount %s target %s", target, mount.Path)
 			found = true
 		}
 	}
+	// Unmount nested mounts before the mounts that contain them.
+	sort.SliceStable(targetMounts, func(i, j int) bool {
+		return pathDepth(targetMounts[i].Path) > pathDepth(targetMounts[j].Path)
+	})
 	return targetMounts, found, nil
+}
+
+// isRemnantTargetMount reports whether mountPath is target, an equivalent view
+// of target (see isEquivalentStagingMountPath), or a mount nested beneath one.
+func isRemnantTargetMount(mountPath, target string) bool {
+	for p := filepath.Clean(mountPath); ; p = filepath.Dir(p) {
+		if isEquivalentStagingMountPath(p, target) {
+			return true
+		}
+		if p == "/" || p == "." {
+			return false
+		}
+	}
+}
+
+// isEquivalentStagingMountPath matches a staging path across the driver chroot
+// and a symlinked kubelet directory. For example, the host path
+// /var/lib/kubelet/... may be exposed as /noderoot/var/lib/kubelet/... or, when
+// /var/lib/kubelet is a symlink to /apps/kubelet, as /noderoot/apps/kubelet/...
+// inside the driver container.
+func isEquivalentStagingMountPath(mountPath, target string) bool {
+	mountPath, target = filepath.Clean(mountPath), filepath.Clean(target)
+	if target == "/" || target == "." {
+		return false
+	}
+	if mountPath == target || strings.HasSuffix(mountPath, "/"+strings.TrimPrefix(target, "/")) {
+		return true
+	}
+	mountMarker := strings.LastIndex(mountPath, csiPluginsPathMarker)
+	targetMarker := strings.LastIndex(target, csiPluginsPathMarker)
+	return mountMarker != -1 && targetMarker != -1 && mountPath[mountMarker:] == target[targetMarker:]
+}
+
+func pathDepth(p string) int {
+	return strings.Count(filepath.Clean(p), "/")
+}
+
+// remnantDeviceName returns the device name backing a remnant mount, resolving
+// device bind mounts and devices that were deleted while still mounted.
+func remnantDeviceName(mount gofsutil.Info) string {
+	device := mount.Device
+	if device == "devtmpfs" || device == "udev" {
+		device = mount.Source
+	}
+	device = normalizeDevicePath(device)
+	if !strings.HasPrefix(device, "/") {
+		return ""
+	}
+	return path.Base(device)
+}
+
+func normalizeDevicePath(device string) string {
+	if device == "" {
+		return ""
+	}
+	device = strings.TrimSuffix(device, deletedDeviceKernelSuffix)
+	return strings.TrimSuffix(path.Clean(device), deletedDeviceSuffix)
 }
 
 func getTargetMount(ctx context.Context, target string, fs fs.Interface) (gofsutil.Info, bool, error) {
@@ -367,34 +435,4 @@ func getRWModeString(isRO bool) string {
 		return "ro"
 	}
 	return "rw"
-}
-
-func format(ctx context.Context, source, fsType string, fs fs.Interface, opts ...string) error {
-	f := log.Fields{
-		"source":  source,
-		"fsType":  fsType,
-		"options": opts,
-	}
-
-	// Use 'ext4' as the default
-	if fsType == "" {
-		fsType = "ext4"
-	}
-
-	mkfsCmd := fmt.Sprintf("mkfs.%s", fsType)
-	mkfsArgs := []string{"-E", "nodiscard", "-F", source}
-
-	if fsType == "xfs" {
-		mkfsArgs = []string{"-K", source}
-	}
-	mkfsArgs = append(mkfsArgs, opts...)
-
-	log.WithContext(ctx).WithFields(f).Infof("formatting with command: %s %v", mkfsCmd, mkfsArgs)
-	out, err := fs.ExecCommand(mkfsCmd, mkfsArgs...)
-	if err != nil {
-		log.WithContext(ctx).WithFields(f).Errorf("formatting disk failed with error: %s, output: %q", err.Error(), string(out))
-		return errors.New(string(out))
-	}
-
-	return nil
 }

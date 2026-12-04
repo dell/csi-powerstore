@@ -1,3 +1,11 @@
+:lock: **Important Notice**
+
+Starting with **Container Storage Module (CSM) 1.19**, the official GitHub repository is the [container-storage-modules](https://github.com/dell/container-storage-modules). The existing standalone GitHub repositories will be deprecated beginning with **CSM 1.21**.
+
+| Current repo location | Monorepo location |
+|----------------------|-------------------|
+| [csi-powerstore](https://github.com/dell/csi-powerstore) | `src/csi-powerstore` |
+
 # CSI Driver for Dell PowerStore
 
 [![Go Report Card](https://goreportcard.com/badge/github.com/dell/csi-powerstore?style=flat-square)](https://goreportcard.com/report/github.com/dell/csi-powerstore)
@@ -36,7 +44,13 @@ To build the source, execute `make clean build`.
 
 To run unit tests, execute `make test`.
 
-To build an image, execute `make docker`.
+To build an image, execute `make images`.
+
+Image metadata is read from the monorepo's
+`.github/configs/release-config.yaml`. `IMAGE_VERSION` is the CSI driver
+version and `IMAGE_RELEASE` is the CSM product release. Both values can be
+overridden explicitly; an optional leading `v` is removed.
+`yq` is required when either value is not supplied on the command line.
 
 ## Runtime Dependencies
 

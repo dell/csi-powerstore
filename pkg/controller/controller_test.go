@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -47,6 +48,7 @@ import (
 	gomega "github.com/onsi/gomega"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	k8score "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -94,6 +96,25 @@ const (
 	validServiceTag           = "service-tag"
 	replicationSessionID      = "123456"
 )
+
+func TestCreateVolumeRejectsInvalidXFSFormatVersionBeforeArrayAccess(t *testing.T) {
+	for _, version := range []string{"v3", "V4", "V5"} {
+		t.Run(version, func(t *testing.T) {
+			service := &Service{}
+			req := &csi.CreateVolumeRequest{
+				Name: "invalid-xfs-version",
+				Parameters: map[string]string{
+					identifiers.KeyXFSFormatVersion: version,
+				},
+			}
+
+			_, err := service.CreateVolume(context.Background(), req)
+
+			assert.Equal(t, codes.InvalidArgument, status.Code(err))
+			assert.Contains(t, err.Error(), identifiers.KeyXFSFormatVersion)
+		})
+	}
+}
 
 var (
 	// format: <uuid>/<gobalID>/scsi
@@ -197,6 +218,150 @@ func TestDeleteNFSExport(t *testing.T) {
 
 	assert.NoError(t, deleteNFSExport(context.Background(), client, gopowerstore.NFSExport{ID: "export-id"}))
 	client.AssertExpectations(t)
+}
+
+// ER-K8S-BR88942-001 FR-1: zone-topology-key driver parameter is parsed and plumbed into the
+// controller service during Init().
+func TestService_Init_ZoneTopologyKey(t *testing.T) {
+	defaultK8sConfigFunc := k8sutils.InClusterConfigFunc
+	defaultK8sClientsetFunc := k8sutils.NewForConfigFunc
+	k8sutils.InClusterConfigFunc = func() (*rest.Config, error) {
+		return &rest.Config{}, nil
+	}
+	k8sutils.NewForConfigFunc = func(_ *rest.Config) (kubernetes.Interface, error) {
+		return fake.NewClientset(), nil
+	}
+	defer func() {
+		k8sutils.InClusterConfigFunc = defaultK8sConfigFunc
+		k8sutils.NewForConfigFunc = defaultK8sClientsetFunc
+	}()
+
+	t.Run("default value when unset", func(t *testing.T) {
+		_ = os.Unsetenv(identifiers.EnvZoneTopologyKey)
+		svc := &Service{Fs: new(mocks.FsInterface)}
+		require.NoError(t, svc.Init())
+		assert.Equal(t, "topology.kubernetes.io/zone", svc.zoneTopologyKey)
+	})
+
+	t.Run("custom key accepted and plumbed through", func(t *testing.T) {
+		_ = os.Setenv(identifiers.EnvZoneTopologyKey, "topology.example.com/zone")
+		defer func() { _ = os.Unsetenv(identifiers.EnvZoneTopologyKey) }()
+		svc := &Service{Fs: new(mocks.FsInterface)}
+		require.NoError(t, svc.Init())
+		assert.Equal(t, "topology.example.com/zone", svc.zoneTopologyKey)
+	})
+}
+
+// ER-K8S-BR88942-001 FR-1 (NFR-3, CG-CERT): a WARNING-level Kubernetes event is emitted at
+// startup for every configured PowerStore system with skipCertificateValidation enabled.
+func TestService_Init_EmitsInsecureTLSWarningEvents(t *testing.T) {
+	defaultK8sConfigFunc := k8sutils.InClusterConfigFunc
+	defaultK8sClientsetFunc := k8sutils.NewForConfigFunc
+	k8sutils.InClusterConfigFunc = func() (*rest.Config, error) {
+		return &rest.Config{}, nil
+	}
+	k8sutils.NewForConfigFunc = func(_ *rest.Config) (kubernetes.Interface, error) {
+		return fake.NewClientset(), nil
+	}
+	defer func() {
+		k8sutils.InClusterConfigFunc = defaultK8sConfigFunc
+		k8sutils.NewForConfigFunc = defaultK8sClientsetFunc
+	}()
+
+	recorder := record.NewFakeRecorder(10)
+	defaultNewEventRecorderFunc := newEventRecorderFunc
+	newEventRecorderFunc = func(_ string) (record.EventRecorder, record.EventBroadcaster, error) {
+		return recorder, nil, nil
+	}
+	defer func() { newEventRecorderFunc = defaultNewEventRecorderFunc }()
+
+	_ = os.Setenv(identifiers.EnvPodName, "csi-powerstore-controller-0")
+	defer func() { _ = os.Unsetenv(identifiers.EnvPodName) }()
+
+	svc := &Service{Fs: new(mocks.FsInterface)}
+	svc.SetArrays(map[string]*array.PowerStoreArray{
+		"gid-insecure": {GlobalID: "gid-insecure", Insecure: true},
+		"gid-secure":   {GlobalID: "gid-secure", Insecure: false},
+	})
+	require.NoError(t, svc.Init())
+
+	select {
+	case event := <-recorder.Events:
+		assert.Contains(t, event, "Warning")
+		assert.Contains(t, event, "gid-insecure")
+	case <-time.After(time.Second):
+		t.Fatal("expected a Warning event identifying the insecure system")
+	}
+
+	select {
+	case event := <-recorder.Events:
+		t.Fatalf("expected no event for the verified system, got: %s", event)
+	default:
+	}
+}
+
+// ER-K8S-BR88942-001 (ER §8 Risk 3, BR Risk 3): a one-time Warning event is emitted when zone
+// configuration first activates, reminding administrators multi-AZ is provisioning-locality and
+// not a substitute for Metro replication. The event does not repeat while zone config stays active.
+func TestService_EmitZoneActivationEventIfNeeded(t *testing.T) {
+	_ = os.Setenv(identifiers.EnvPodName, "csi-powerstore-controller-0")
+	defer func() { _ = os.Unsetenv(identifiers.EnvPodName) }()
+
+	t.Run("first activation emits a Warning event", func(t *testing.T) {
+		recorder := record.NewFakeRecorder(10)
+		svc := &Service{EventRecorder: recorder}
+		svc.SetArrays(map[string]*array.PowerStoreArray{
+			"gid-zoned": {GlobalID: "gid-zoned", Zone: "us-east-1a"},
+		})
+
+		svc.emitZoneActivationEventIfNeeded()
+
+		select {
+		case event := <-recorder.Events:
+			assert.Contains(t, event, "Warning")
+			assert.Contains(t, event, "provisioning")
+		case <-time.After(time.Second):
+			t.Fatal("expected a Warning event on zone activation")
+		}
+	})
+
+	t.Run("no event when no zones configured", func(t *testing.T) {
+		recorder := record.NewFakeRecorder(10)
+		svc := &Service{EventRecorder: recorder}
+		svc.SetArrays(map[string]*array.PowerStoreArray{
+			"gid-unzoned": {GlobalID: "gid-unzoned"},
+		})
+
+		svc.emitZoneActivationEventIfNeeded()
+
+		select {
+		case event := <-recorder.Events:
+			t.Fatalf("expected no event when no zones are configured, got: %s", event)
+		default:
+		}
+	})
+
+	t.Run("no repeat event on subsequent calls while still active", func(t *testing.T) {
+		recorder := record.NewFakeRecorder(10)
+		svc := &Service{EventRecorder: recorder}
+		svc.SetArrays(map[string]*array.PowerStoreArray{
+			"gid-zoned": {GlobalID: "gid-zoned", Zone: "us-east-1a"},
+		})
+
+		svc.emitZoneActivationEventIfNeeded()
+		select {
+		case <-recorder.Events:
+		case <-time.After(time.Second):
+			t.Fatal("expected the first activation event")
+		}
+
+		svc.emitZoneActivationEventIfNeeded()
+		select {
+		case event := <-recorder.Events:
+			t.Fatalf("expected no repeat event on second call while already active, got: %s", event)
+		default:
+		}
+	})
 }
 
 func TestCSIControllerService(t *testing.T) {
@@ -1174,6 +1339,60 @@ var _ = ginkgo.Describe("CSIControllerService", func() {
 				gomega.Expect(err.Error()).To(gomega.ContainSubstring(fmt.Sprintf("replication session %s has a resource type %s, wanted type 'volume'",
 					validSessionID, resourceType)))
 			})
+		})
+
+		ginkgo.It("should fail with FailedPrecondition when CreateVolume gets sync-not-paused error and VG context is set", func() {
+			syncNotPausedErr := gopowerstore.APIError{ErrorMsg: &api.ErrorMsg{}}
+			syncNotPausedErr.StatusCode = http.StatusBadRequest
+			syncNotPausedErr.Message = "The operation is restricted as sync replication session for resource " + validVolumeGroupName + " is not paused."
+
+			clientMock.On("GetVolumeByName", mock.Anything, mock.Anything).Return(
+				gopowerstore.Volume{}, errors.New("no vol found"),
+			)
+			clientMock.On("GetVolumeGroupByName", mock.Anything, validGroupNameSync).
+				Return(gopowerstore.VolumeGroup{ID: validGroupID, Name: validVolumeGroupName, ProtectionPolicyID: validPolicyID, IsWriteOrderConsistent: true}, nil)
+			req.Parameters[ctrlSvc.WithRP(KeyReplicationMode)] = replicationModeSync
+			req.Parameters[ctrlSvc.WithRP(KeyReplicationRPO)] = zeroRPO
+			req.Parameters[KeyCSIPVCName] = req.Name
+			req.Parameters[KeyCSIPVCNamespace] = validNamespaceName
+			clientMock.On("GetCustomHTTPHeaders").Return(api.NewSafeHeader().GetHeader())
+			clientMock.On("GetSoftwareMajorMinorVersion", context.Background()).Return(float32(3.0), nil)
+			clientMock.On("SetCustomHTTPHeaders", mock.Anything).Return(nil)
+			clientMock.On("CreateVolume", mock.Anything, mock.Anything).Return(gopowerstore.CreateResponse{}, syncNotPausedErr)
+
+			res, err := ctrlSvc.CreateVolume(context.Background(), req)
+			gomega.Expect(res).To(gomega.BeNil())
+			gomega.Expect(err).ToNot(gomega.BeNil())
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("sync replication session is not paused"))
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring(validVolumeGroupName))
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("repctl --rg <rg-name> exec -a suspend"))
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("kubectl get rg"))
+			st, _ := status.FromError(err)
+			gomega.Expect(st.Code()).To(gomega.Equal(codes.FailedPrecondition))
+		})
+
+		ginkgo.It("should fail with FailedPrecondition when CreateVolume gets sync-not-paused error and VG context is unavailable", func() {
+			syncNotPausedErr := gopowerstore.APIError{ErrorMsg: &api.ErrorMsg{}}
+			syncNotPausedErr.StatusCode = http.StatusBadRequest
+			syncNotPausedErr.Message = "The operation is restricted as sync replication session for resource vg is not paused."
+
+			// Plain SCSI volume (no VG context): CreateVolume returns the sync error directly.
+			noVGReq := getTypicalCreateVolumeRequest("my-vol-no-vg", validVolSize)
+			noVGReq.Parameters[identifiers.KeyArrayID] = firstValidID
+			clientMock.On("GetVolumeByName", mock.Anything, "my-vol-no-vg").Return(
+				gopowerstore.Volume{}, errors.New("no vol found"),
+			)
+			clientMock.On("GetCustomHTTPHeaders").Return(api.NewSafeHeader().GetHeader())
+			clientMock.On("GetSoftwareMajorMinorVersion", context.Background()).Return(float32(3.0), nil)
+			clientMock.On("SetCustomHTTPHeaders", mock.Anything).Return(nil)
+			clientMock.On("CreateVolume", mock.Anything, mock.Anything).Return(gopowerstore.CreateResponse{}, syncNotPausedErr)
+
+			res, err := ctrlSvc.CreateVolume(context.Background(), noVGReq)
+			gomega.Expect(res).To(gomega.BeNil())
+			gomega.Expect(err).ToNot(gomega.BeNil())
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("sync replication session is not paused"))
+			st, _ := status.FromError(err)
+			gomega.Expect(st.Code()).To(gomega.Equal(codes.FailedPrecondition))
 		})
 	})
 
@@ -3243,6 +3462,380 @@ var _ = ginkgo.Describe("CSIControllerService", func() {
 			})
 		})
 
+		// ER-K8S-BR88942-001 cross-zone clone/snapshot guard (Issue 2 fix)
+		// When zone-pool selection is active, clones and snapshot-restores whose source is in
+		// a different zone than the scheduler-selected zone must be rejected early with a clear
+		// error (ER Non-Goal 1: zone boundary is intentionally hard; ER FG-02).
+		ginkgo.When("zone-aware clone/snapshot routing (ER BR88942)", func() {
+			// Helper: configure ctrlSvc with two zoned arrays so that zone-pool routing
+			// fires when no arrayID is set. We use the first-match fallback path
+			// (ZonePoolMgr = nil) to avoid capacity-query complexity — the cross-zone
+			// guard fires before any PowerStore API call regardless of pool presence.
+			// firstValidID → zone "us-east-1a", secondValidID → zone "us-east-1b".
+			// Returned cleanup func restores the original state.
+			setupZonedService := func() func() {
+				arr1 := ctrlSvc.Arrays()[firstValidID]
+				arr2 := ctrlSvc.Arrays()[secondValidID]
+				orig1, orig2 := arr1.Zone, arr2.Zone
+				origKey := ctrlSvc.zoneTopologyKey
+				origZPM := ctrlSvc.ZonePoolMgr
+				arr1.Zone = "us-east-1a"
+				arr2.Zone = "us-east-1b"
+				ctrlSvc.zoneTopologyKey = "topology.kubernetes.io/zone"
+				ctrlSvc.ZonePoolMgr = nil // use first-match fallback
+				return func() {
+					arr1.Zone = orig1
+					arr2.Zone = orig2
+					ctrlSvc.zoneTopologyKey = origKey
+					ctrlSvc.ZonePoolMgr = origZPM
+				}
+			}
+
+			// zoneTopologyReq returns AccessibilityRequirements advertising the given zone.
+			zoneTopologyReq := func(zone string) *csi.TopologyRequirement {
+				return &csi.TopologyRequirement{
+					Preferred: []*csi.Topology{
+						{Segments: map[string]string{"topology.kubernetes.io/zone": zone}},
+					},
+				}
+			}
+
+			ginkgo.It("should reject cross-zone clone when source is in different zone [Block]", func() {
+				cleanup := setupZonedService()
+				defer cleanup()
+
+				// Source volume lives on firstValidID (zone "us-east-1a")
+				// But the scheduler selected zone "us-east-1b" (secondValidID)
+				srcID := validBaseVolID + "/" + firstValidID + "/scsi"
+				contentSource := &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+					Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: srcID},
+				}}
+
+				// CheckName calls GetVolumeByName before reaching the guard
+				clientMock.On("GetVolumeByName", mock.Anything, mock.Anything).Return(
+					gopowerstore.Volume{}, errors.New("not found"),
+				).Maybe()
+
+				req := getTypicalCreateVolumeRequest("cross-zone-clone", validVolSize)
+				req.VolumeContentSource = contentSource
+				// No arrayID — zone routing fires
+				req.AccessibilityRequirements = zoneTopologyReq("us-east-1b")
+
+				_, err := ctrlSvc.CreateVolume(context.Background(), req)
+				gomega.Expect(err).NotTo(gomega.BeNil())
+				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("cross-zone clones are not supported"))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("us-east-1a"))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("us-east-1b"))
+			})
+
+			ginkgo.It("should reject cross-zone snapshot restore when source is in different zone [Block]", func() {
+				cleanup := setupZonedService()
+				defer cleanup()
+
+				// Snapshot lives on firstValidID (zone "us-east-1a")
+				// Scheduler selected zone "us-east-1b"
+				snapID := validBaseVolID + "/" + firstValidID + "/scsi"
+				contentSource := &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+					Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snapID},
+				}}
+
+				clientMock.On("GetVolumeByName", mock.Anything, mock.Anything).Return(
+					gopowerstore.Volume{}, errors.New("not found"),
+				).Maybe()
+
+				req := getTypicalCreateVolumeRequest("cross-zone-snap-restore", validVolSize)
+				req.VolumeContentSource = contentSource
+				req.AccessibilityRequirements = zoneTopologyReq("us-east-1b")
+
+				_, err := ctrlSvc.CreateVolume(context.Background(), req)
+				gomega.Expect(err).NotTo(gomega.BeNil())
+				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("cross-zone snapshot restores are not supported"))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("us-east-1a"))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("us-east-1b"))
+			})
+
+			ginkgo.It("should allow same-zone clone when source and selected zone match [Block]", func() {
+				cleanup := setupZonedService()
+				defer cleanup()
+
+				// Source and selection both in "us-east-1a" (firstValidID)
+				srcID := validBaseVolID + "/" + firstValidID + "/scsi"
+				contentSource := &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+					Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: srcID},
+				}}
+
+				volName := "same-zone-clone"
+				clientMock.On("GetVolumeByName", mock.Anything, volName).Return(
+					gopowerstore.Volume{}, errors.New("not found"),
+				)
+				clientMock.On("GetSoftwareMajorMinorVersion", context.Background()).Return(float32(3.0), nil)
+				clientMock.On("SetCustomHTTPHeaders", mock.Anything).Return(nil)
+				clientMock.On("GetCustomHTTPHeaders").Return(api.NewSafeHeader().GetHeader())
+				clientMock.On("GetVolume", mock.Anything, validBaseVolID).Return(
+					gopowerstore.Volume{ID: validBaseVolID, Size: validVolSize}, nil,
+				)
+				volClone := &gopowerstore.VolumeClone{Name: &volName}
+				addMetaData(volClone)
+				clientMock.On("CloneVolume", mock.Anything, volClone, validBaseVolID).Return(
+					gopowerstore.CreateResponse{ID: validBaseVolID}, nil,
+				)
+				clientMock.On("GetAppliance", context.Background(), mock.Anything).Return(
+					gopowerstore.ApplianceInstance{ServiceTag: validServiceTag}, nil,
+				)
+
+				req := getTypicalCreateVolumeRequest(volName, validVolSize)
+				req.VolumeContentSource = contentSource
+				req.AccessibilityRequirements = zoneTopologyReq("us-east-1a")
+
+				res, err := ctrlSvc.CreateVolume(context.Background(), req)
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).NotTo(gomega.BeNil())
+				gomega.Expect(res.Volume.VolumeId).To(gomega.ContainSubstring(firstValidID))
+			})
+		})
+
+		// Q14 / reviewer Rishabh-R (review #7148892): clone routing fires even when zone config
+		// is NOT active. The gate is !arrayIDSpecified && !IsMetro(), not zoneSel != nil.
+		// Before this change, an unzoned multi-array deployment always cloned from DefaultArray()
+		// regardless of which array the source volume lives on. Now it routes to the source array,
+		// which is the only valid behaviour on PowerStore (clones are array-local).
+		// This test documents and verifies that behaviour change for the non-zoned case.
+		ginkgo.When("cloning from a volume on a non-default array with zone config inactive", func() {
+			ginkgo.It("should route clone to source volume's array, not DefaultArray", func() {
+				// Source lives on secondValidID; default array is firstValidID.
+				// No zone is set on either array → isZoneConfigActive() returns false → zoneSel is nil.
+				srcID := validBaseVolID + "/" + secondValidID + "/scsi"
+				contentSource := &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+					Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: srcID},
+				}}
+
+				volName := "unzoned-clone"
+				clientMock.On("GetVolumeByName", mock.Anything, volName).Return(
+					gopowerstore.Volume{}, errors.New("not found"),
+				)
+				clientMock.On("GetSoftwareMajorMinorVersion", context.Background()).Return(float32(3.0), nil)
+				clientMock.On("SetCustomHTTPHeaders", mock.Anything).Return(nil)
+				clientMock.On("GetCustomHTTPHeaders").Return(api.NewSafeHeader().GetHeader())
+				clientMock.On("GetVolume", mock.Anything, validBaseVolID).Return(
+					gopowerstore.Volume{ID: validBaseVolID, Size: validVolSize}, nil,
+				)
+				volClone := &gopowerstore.VolumeClone{Name: &volName}
+				addMetaData(volClone)
+				clientMock.On("CloneVolume", mock.Anything, volClone, validBaseVolID).Return(
+					gopowerstore.CreateResponse{ID: validBaseVolID}, nil,
+				)
+				clientMock.On("GetAppliance", context.Background(), mock.Anything).Return(
+					gopowerstore.ApplianceInstance{ServiceTag: validServiceTag}, nil,
+				)
+
+				req := getTypicalCreateVolumeRequest(volName, validVolSize)
+				req.VolumeContentSource = contentSource
+				// No arrayID, no zone topology: unzoned multi-array case.
+
+				res, err := ctrlSvc.CreateVolume(context.Background(), req)
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).NotTo(gomega.BeNil())
+				// Volume ID must carry secondValidID (source array), not firstValidID (default array).
+				gomega.Expect(res.Volume.VolumeId).To(gomega.ContainSubstring(secondValidID),
+					"clone must be routed to the source volume's array (%s), not DefaultArray (%s)",
+					secondValidID, firstValidID)
+			})
+		})
+
+		// Legacy (no arrayID) clone/snapshot routing: the source array is used when it is
+		// configured, and the request fails with a clear error when it is not.
+		ginkgo.When("routing clone and snapshot restore to the source array without an arrayID", func() {
+			zoneTopologyReq := func(zone string) *csi.TopologyRequirement {
+				return &csi.TopologyRequirement{
+					Preferred: []*csi.Topology{
+						{Segments: map[string]string{"topology.kubernetes.io/zone": zone}},
+					},
+				}
+			}
+
+			setupZonedService := func() func() {
+				arr1 := ctrlSvc.Arrays()[firstValidID]
+				arr2 := ctrlSvc.Arrays()[secondValidID]
+				orig1, orig2 := arr1.Zone, arr2.Zone
+				origKey := ctrlSvc.zoneTopologyKey
+				origZPM := ctrlSvc.ZonePoolMgr
+				arr1.Zone = "us-east-1a"
+				arr2.Zone = "us-east-1b"
+				ctrlSvc.zoneTopologyKey = "topology.kubernetes.io/zone"
+				ctrlSvc.ZonePoolMgr = nil
+				return func() {
+					arr1.Zone = orig1
+					arr2.Zone = orig2
+					ctrlSvc.zoneTopologyKey = origKey
+					ctrlSvc.ZonePoolMgr = origZPM
+				}
+			}
+
+			snapshotRestoreReq := func(volName, snapID string) *csi.CreateVolumeRequest {
+				req := getTypicalCreateVolumeRequest(volName, validVolSize)
+				req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+					Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snapID},
+				}}
+				return req
+			}
+
+			cloneReq := func(volName, srcID string) *csi.CreateVolumeRequest {
+				req := getTypicalCreateVolumeRequest(volName, validVolSize)
+				req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+					Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: srcID},
+				}}
+				return req
+			}
+
+			mockSnapshotRestore := func() {
+				clientMock.On("GetVolumeByName", mock.Anything, mock.Anything).Return(
+					gopowerstore.Volume{}, errors.New("not found"),
+				).Maybe()
+				clientMock.On("GetVolume", mock.Anything, validBaseVolID).Return(
+					gopowerstore.Volume{ID: validBaseVolID, Size: validVolSize}, nil,
+				)
+				clientMock.On("CreateVolumeFromSnapshot", mock.Anything, mock.Anything, validBaseVolID).
+					Return(gopowerstore.CreateResponse{ID: validBaseVolID}, nil)
+			}
+
+			ginkgo.It("should route snapshot restore to the snapshot's array with zone config inactive [Block]", func() {
+				mockSnapshotRestore()
+
+				req := snapshotRestoreReq("unzoned-snap-restore", validBaseVolID+"/"+secondValidID+"/scsi")
+				res, err := ctrlSvc.CreateVolume(context.Background(), req)
+
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res.Volume.VolumeId).To(gomega.ContainSubstring(secondValidID),
+					"snapshot restore must be routed to the snapshot's array, not DefaultArray")
+				gomega.Expect(res.Volume.VolumeId).NotTo(gomega.ContainSubstring(firstValidID))
+			})
+
+			ginkgo.It("should allow same-zone snapshot restore when snapshot and selected zone match [Block]", func() {
+				cleanup := setupZonedService()
+				defer cleanup()
+				mockSnapshotRestore()
+
+				req := snapshotRestoreReq("same-zone-snap-restore", validBaseVolID+"/"+firstValidID+"/scsi")
+				req.AccessibilityRequirements = zoneTopologyReq("us-east-1a")
+				res, err := ctrlSvc.CreateVolume(context.Background(), req)
+
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res.Volume.VolumeId).To(gomega.ContainSubstring(firstValidID))
+			})
+
+			ginkgo.It("should route to the source array when zone config is active but the request has no zone topology [Block]", func() {
+				cleanup := setupZonedService()
+				defer cleanup()
+				mockSnapshotRestore()
+
+				// Source lives on secondValidID (zone b); the request carries no zone topology, so
+				// it falls back to the default array (AC-008) and is then rerouted to the source.
+				req := snapshotRestoreReq("no-zone-topology-snap-restore", validBaseVolID+"/"+secondValidID+"/scsi")
+				res, err := ctrlSvc.CreateVolume(context.Background(), req)
+
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res.Volume.VolumeId).To(gomega.ContainSubstring(secondValidID))
+			})
+
+			ginkgo.It("should route NFS clone to the source volume's array without an arrayID [NFS]", func() {
+				volName := "unzoned-nfs-clone"
+				clientMock.On("GetFS", mock.Anything, validBaseVolID).Return(gopowerstore.FileSystem{
+					ID:        validBaseVolID,
+					SizeTotal: validVolSize + ReservedSize,
+				}, nil)
+				fsClone := &gopowerstore.FsClone{Name: &volName, Description: nil}
+				addMetaData(fsClone)
+				clientMock.On("CloneFS", mock.Anything, fsClone, validBaseVolID).
+					Return(gopowerstore.CreateResponse{ID: validBaseVolID}, nil)
+
+				req := getTypicalCreateVolumeNFSRequest(volName, validVolSize)
+				// The node publishes NFS labels for both arrays; the default array is checked first.
+				req.AccessibilityRequirements.Preferred[0].Segments[identifiers.Name+"/"+ctrlSvc.Arrays()[firstValidID].GetIP()+"-nfs"] = "true"
+				req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+					Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: validNfsVolumeID},
+				}}
+
+				res, err := ctrlSvc.CreateVolume(context.Background(), req)
+
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res.Volume.VolumeId).To(gomega.Equal(filepath.Join(validBaseVolID, secondValidID, "nfs")))
+			})
+
+			ginkgo.It("should return NotFound when the clone source's array is not configured [Block]", func() {
+				req := cloneReq("unknown-array-clone", validBaseVolID+"/PSunknown/scsi")
+				res, err := ctrlSvc.CreateVolume(context.Background(), req)
+
+				gomega.Expect(res).To(gomega.BeNil())
+				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.NotFound))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("PSunknown"))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("not configured"))
+			})
+
+			ginkgo.It("should return NotFound when the snapshot's array is not configured [Block]", func() {
+				req := snapshotRestoreReq("unknown-array-snap", validBaseVolID+"/PSunknown/scsi")
+				res, err := ctrlSvc.CreateVolume(context.Background(), req)
+
+				gomega.Expect(res).To(gomega.BeNil())
+				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.NotFound))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("PSunknown"))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("not configured"))
+			})
+
+			ginkgo.It("should return the parse error for a malformed clone source volume ID [Block]", func() {
+				req := cloneReq("malformed-clone-source", validBaseVolID+"/"+firstValidID)
+				res, err := ctrlSvc.CreateVolume(context.Background(), req)
+
+				gomega.Expect(res).To(gomega.BeNil())
+				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("malformed volume id"))
+			})
+
+			ginkgo.It("should return the parse error for a malformed snapshot ID [Block]", func() {
+				req := snapshotRestoreReq("malformed-snapshot-source", validBaseVolID+"/"+firstValidID)
+				res, err := ctrlSvc.CreateVolume(context.Background(), req)
+
+				gomega.Expect(res).To(gomega.BeNil())
+				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("malformed volume id"))
+			})
+		})
+
+		// Zone-pool NFS provisioning: pooled selection does not read NAS configuration, so a
+		// selected system without a NAS server must be rejected with a clear error.
+		ginkgo.When("zone-pool selection picks a system without a NAS server for an NFS volume", func() {
+			ginkgo.It("should fail with FailedPrecondition before touching the array [NFS]", func() {
+				arr1 := ctrlSvc.Arrays()[firstValidID] // iSCSI array with no NasName
+				orig1 := arr1.Zone
+				origKey := ctrlSvc.zoneTopologyKey
+				origZPM := ctrlSvc.ZonePoolMgr
+				arr1.Zone = "us-east-1a"
+				ctrlSvc.zoneTopologyKey = "topology.kubernetes.io/zone"
+				ctrlSvc.ZonePoolMgr = nil
+				defer func() {
+					arr1.Zone = orig1
+					ctrlSvc.zoneTopologyKey = origKey
+					ctrlSvc.ZonePoolMgr = origZPM
+				}()
+
+				req := getTypicalCreateVolumeNFSRequest("zone-pool-nfs-no-nas", validVolSize)
+				req.AccessibilityRequirements = &csi.TopologyRequirement{
+					Preferred: []*csi.Topology{
+						{Segments: map[string]string{"topology.kubernetes.io/zone": "us-east-1a"}},
+					},
+				}
+
+				res, err := ctrlSvc.CreateVolume(context.Background(), req)
+
+				gomega.Expect(res).To(gomega.BeNil())
+				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.FailedPrecondition))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("no NAS server configured"))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring(firstValidID))
+				clientMock.AssertNotCalled(ginkgo.GinkgoT(), "GetNASByName", mock.Anything, mock.Anything)
+			})
+		})
+
 		ginkgo.When("there is no array IP in storage class", func() {
 			ginkgo.It("should use default array", func() {
 				clientMock.On("GetCustomHTTPHeaders").Return(api.NewSafeHeader().GetHeader())
@@ -3741,6 +4334,7 @@ var _ = ginkgo.Describe("CSIControllerService", func() {
 					Return(gopowerstore.VolumeGroups{VolumeGroup: []gopowerstore.VolumeGroup{{ID: validGroupID, ProtectionPolicyID: validPolicyID}}}, nil)
 				clientMock.On("RemoveMembersFromVolumeGroup", mock.Anything, mock.AnythingOfType("*gopowerstore.VolumeGroupMembers"), validGroupID).
 					Return(gopowerstore.EmptyResponse(""), gopowerstore.NewNotFoundError())
+				clientMock.On("GetCluster", mock.Anything).Return(gopowerstore.Cluster{Name: validClusterName}, nil)
 
 				req := &csi.DeleteVolumeRequest{VolumeId: validBlockVolumeID}
 				res, err := ctrlSvc.DeleteVolume(context.Background(), req)
@@ -3748,6 +4342,153 @@ var _ = ginkgo.Describe("CSIControllerService", func() {
 				gomega.Expect(res).To(gomega.BeNil())
 				gomega.Expect(err).ToNot(gomega.BeNil())
 				gomega.Expect(err.Error()).To(gomega.ContainSubstring("failed to remove volume"))
+			})
+
+			ginkgo.It("should fail with actionable message when sync replication session is not paused", func() {
+				syncNotPausedErr := gopowerstore.APIError{ErrorMsg: &api.ErrorMsg{}}
+				syncNotPausedErr.StatusCode = http.StatusBadRequest
+				syncNotPausedErr.Message = "The operation is restricted as sync replication session for resource " + validVolumeGroupName + " is not paused."
+
+				clientMock.On("GetSnapshotsByVolumeID", mock.Anything, validBaseVolID).Return([]gopowerstore.Volume{}, nil)
+				clientMock.On("GetVolumeGroupsByVolumeID", mock.Anything, validBaseVolID).
+					Return(gopowerstore.VolumeGroups{VolumeGroup: []gopowerstore.VolumeGroup{{ID: validGroupID, Name: validVolumeGroupName, ProtectionPolicyID: validPolicyID}}}, nil)
+				clientMock.On("RemoveMembersFromVolumeGroup", mock.Anything, mock.AnythingOfType("*gopowerstore.VolumeGroupMembers"), validGroupID).
+					Return(gopowerstore.EmptyResponse(""), syncNotPausedErr)
+
+				req := &csi.DeleteVolumeRequest{VolumeId: validBlockVolumeID}
+				res, err := ctrlSvc.DeleteVolume(context.Background(), req)
+
+				gomega.Expect(res).To(gomega.BeNil())
+				gomega.Expect(err).ToNot(gomega.BeNil())
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("sync replication session is not paused"))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring(validVolumeGroupName))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("repctl --rg <rg-name> exec -a suspend"))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("kubectl get rg"))
+				st, ok := status.FromError(err)
+				gomega.Expect(ok).To(gomega.BeTrue())
+				gomega.Expect(st.Code()).To(gomega.Equal(codes.FailedPrecondition))
+			})
+		})
+
+		ginkgo.When("delete block volume in a replication target volume group", func() {
+			var targetVG gopowerstore.VolumeGroup
+
+			ginkgo.BeforeEach(func() {
+				replDestErr := gopowerstore.APIError{ErrorMsg: &api.ErrorMsg{}}
+				replDestErr.StatusCode = http.StatusUnprocessableEntity
+				targetVG = gopowerstore.VolumeGroup{
+					ID:                 validGroupID,
+					Name:               "tw-uid-" + validClusterName + "-Five_Minutes",
+					ProtectionPolicyID: validPolicyID,
+				}
+				replDestErr.Message = "Volumes cannot be removed from volume group " + targetVG.Name + " because it is a replication destination."
+				clientMock.On("GetVolumeGroupsByVolumeID", mock.Anything, validBaseVolID).
+					Return(gopowerstore.VolumeGroups{VolumeGroup: []gopowerstore.VolumeGroup{targetVG}}, nil)
+				clientMock.On("RemoveMembersFromVolumeGroup", mock.Anything, mock.AnythingOfType("*gopowerstore.VolumeGroupMembers"), validGroupID).
+					Return(gopowerstore.EmptyResponse(""), replDestErr)
+				clientMock.On("GetCluster", mock.Anything).Return(gopowerstore.Cluster{Name: validClusterName}, nil)
+				refetchedVG := targetVG
+				refetchedVG.IsReplicationDestination = true
+				clientMock.On("GetVolumeGroup", mock.Anything, validGroupID).Return(refetchedVG, nil)
+			})
+
+			ginkgo.It("should clean up the target volume group and delete the volume once the session is gone", func() {
+				emptyPolicy := ""
+				clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).
+					Return(gopowerstore.ReplicationSession{}, gopowerstore.NewNotFoundError())
+				clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, validGroupID, &gopowerstore.VolumeGroupChangePolicy{ProtectionPolicyID: ""}).
+					Return(gopowerstore.EmptyResponse(""), nil)
+				clientMock.On("DeleteProtectionPolicy", mock.Anything, validPolicyID).Return(gopowerstore.EmptyResponse(""), nil)
+				clientMock.On("DeleteVolumeGroup", mock.Anything, validGroupID).Return(gopowerstore.EmptyResponse(""), nil)
+				clientMock.On("ModifyVolume", mock.Anything, &gopowerstore.VolumeModify{ProtectionPolicyID: &emptyPolicy}, validBaseVolID).
+					Return(gopowerstore.EmptyResponse(""), nil)
+				clientMock.On("GetVolume", mock.Anything, validBaseVolID).Return(gopowerstore.Volume{ID: validBaseVolID, Size: validVolSize}, nil)
+				clientMock.On("GetSnapshotsByVolumeID", mock.Anything, validBaseVolID).Return([]gopowerstore.Volume{}, nil)
+				clientMock.On("DeleteVolume", mock.Anything, mock.AnythingOfType("*gopowerstore.VolumeDelete"), validBaseVolID).
+					Return(gopowerstore.EmptyResponse(""), nil)
+
+				res, err := ctrlSvc.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: validBlockVolumeID})
+
+				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(res).To(gomega.Equal(&csi.DeleteVolumeResponse{}))
+				clientMock.AssertCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, validGroupID)
+			})
+
+			ginkgo.It("should fail and keep the volume group while the replication session is still active", func() {
+				clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).
+					Return(gopowerstore.ReplicationSession{ID: validSessionID, State: gopowerstore.RsStateOk, Role: string(gopowerstore.ReplicationRoleDestination)}, nil)
+
+				res, err := ctrlSvc.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: validBlockVolumeID})
+
+				gomega.Expect(res).To(gomega.BeNil())
+				gomega.Expect(err).ToNot(gomega.BeNil())
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("failed to remove volume"))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("still active"))
+				clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+				clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolume", mock.Anything, mock.Anything, mock.Anything)
+			})
+
+			ginkgo.It("should not clean up the volume group when the error is not about a replication destination", func() {
+				clientMock.ExpectedCalls = nil
+				clientMock.On("GetVolumeGroupsByVolumeID", mock.Anything, validBaseVolID).
+					Return(gopowerstore.VolumeGroups{VolumeGroup: []gopowerstore.VolumeGroup{targetVG}}, nil)
+				clientMock.On("RemoveMembersFromVolumeGroup", mock.Anything, mock.AnythingOfType("*gopowerstore.VolumeGroupMembers"), validGroupID).
+					Return(gopowerstore.EmptyResponse(""), errors.New("some other failure"))
+
+				res, err := ctrlSvc.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: validBlockVolumeID})
+
+				gomega.Expect(res).To(gomega.BeNil())
+				gomega.Expect(err).ToNot(gomega.BeNil())
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("some other failure"))
+				clientMock.AssertNotCalled(ginkgo.GinkgoT(), "GetVolumeGroup", mock.Anything, mock.Anything)
+				clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+			})
+
+			for _, tc := range []struct {
+				name       string
+				statusCode int
+				message    string
+			}{
+				{"422 with an unrelated message", http.StatusUnprocessableEntity, "some unrelated API failure"},
+				{"400 with the replication destination message", http.StatusBadRequest,
+					"Volumes cannot be removed from volume group vg because it is a replication destination."},
+			} {
+				ginkgo.It("should not clean up the volume group when an APIError does not match a replication destination: "+tc.name, func() {
+					apiErr := gopowerstore.APIError{ErrorMsg: &api.ErrorMsg{}}
+					apiErr.StatusCode = tc.statusCode
+					apiErr.Message = tc.message
+					clientMock.ExpectedCalls = nil
+					clientMock.On("GetVolumeGroupsByVolumeID", mock.Anything, validBaseVolID).
+						Return(gopowerstore.VolumeGroups{VolumeGroup: []gopowerstore.VolumeGroup{targetVG}}, nil)
+					clientMock.On("RemoveMembersFromVolumeGroup", mock.Anything, mock.AnythingOfType("*gopowerstore.VolumeGroupMembers"), validGroupID).
+						Return(gopowerstore.EmptyResponse(""), apiErr)
+
+					res, err := ctrlSvc.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: validBlockVolumeID})
+
+					gomega.Expect(res).To(gomega.BeNil())
+					gomega.Expect(err).ToNot(gomega.BeNil())
+					gomega.Expect(err.Error()).To(gomega.ContainSubstring("failed to remove volume"))
+					st, ok := status.FromError(err)
+					gomega.Expect(ok).To(gomega.BeTrue())
+					gomega.Expect(st.Code()).To(gomega.Equal(codes.Internal))
+					clientMock.AssertNotCalled(ginkgo.GinkgoT(), "GetVolumeGroup", mock.Anything, mock.Anything)
+					clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolumeGroup", mock.Anything, mock.Anything)
+				})
+			}
+
+			ginkgo.It("should fail when the target volume group cannot be deleted", func() {
+				clientMock.On("GetReplicationSessionByLocalResourceID", mock.Anything, validGroupID).
+					Return(gopowerstore.ReplicationSession{}, gopowerstore.NewNotFoundError())
+				clientMock.On("UpdateVolumeGroupProtectionPolicy", mock.Anything, validGroupID, mock.Anything).Return(gopowerstore.EmptyResponse(""), nil)
+				clientMock.On("DeleteProtectionPolicy", mock.Anything, validPolicyID).Return(gopowerstore.EmptyResponse(""), nil)
+				clientMock.On("DeleteVolumeGroup", mock.Anything, validGroupID).Return(gopowerstore.EmptyResponse(""), errors.New("delete failed"))
+
+				res, err := ctrlSvc.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: validBlockVolumeID})
+
+				gomega.Expect(res).To(gomega.BeNil())
+				gomega.Expect(err).ToNot(gomega.BeNil())
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("failed to delete replication target volume group"))
+				clientMock.AssertNotCalled(ginkgo.GinkgoT(), "DeleteVolume", mock.Anything, mock.Anything, mock.Anything)
 			})
 		})
 
@@ -10572,6 +11313,7 @@ func TestEmitNAAPlacementEvent(t *testing.T) {
 		s := &Service{EventRecorder: capturer}
 		s.emitNAAPlacementEvent(context.Background(), k8score.EventTypeNormal, EventReasonXCOPYSuccess,
 			"XCOPY eligible", "my-pvc", "test-namespace")
+		pvcEventsInFlight.wait() // the event is prepared in the background
 
 		if capturer.lastObjRef == nil {
 			t.Fatalf("expected ObjectReference to be captured")
@@ -10598,6 +11340,7 @@ func TestEmitNAAPlacementEvent(t *testing.T) {
 		s := &Service{EventRecorder: capturer}
 		s.emitNAAPlacementEvent(context.Background(), k8score.EventTypeNormal, EventReasonNAAResolutionSuccess,
 			"NAA resolved", "nonexistent-pvc", "test-namespace")
+		pvcEventsInFlight.wait() // the event is prepared in the background
 
 		if capturer.lastObjRef == nil {
 			t.Fatalf("expected ObjectReference to be captured")

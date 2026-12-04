@@ -537,6 +537,7 @@ func (s *CSIAddonsReplicationServer) disableVolumeReplicationForVolume(
 }
 
 // disableBlockReplication disables replication for a block volume by unassigning its protection policy
+// this needs to happen on the source side, if we receive a call on the destination side, it is treated as a nop
 func (s *CSIAddonsReplicationServer) disableBlockReplication(
 	ctx context.Context,
 	client gopowerstore.Client,
@@ -573,10 +574,9 @@ func (s *CSIAddonsReplicationServer) disableBlockReplication(
 
 	if rs.Role == string(gopowerstore.ReplicationRoleDestination) {
 		// Session still active — source-side cleanup has not yet completed.
-		// Return Aborted so the controller retries after the source VGR's
-		// DisableVolumeReplication removes the replication session.
-		log.Infof("DisableVolumeReplication: volume %s is Destination with active session %s; returning Aborted (source cleanup pending)", volumeUUID, rs.ID)
-		return nil, status.Errorf(codes.OutOfRange, "destination volume %s still has active replication session %s; retry after source-side cleanup", volumeUUID, rs.ID)
+		log.Infof("DisableVolumeReplication: volume %s is Destination with active session %s; returning success (cleanup pending on source side)", volumeUUID, rs.ID)
+		resp := csiaddonsreplication.DisableVolumeReplicationResponse{}
+		return &resp, nil
 	}
 
 	// Get the volume to capture its protection policy ID before unassigning
@@ -643,225 +643,225 @@ func (s *CSIAddonsReplicationServer) disableBlockReplication(
 	return &csiaddonsreplication.DisableVolumeReplicationResponse{}, nil
 }
 
-// disableVolumeReplicationForVolumeGroup disables replication for a volume group
-// disableVolumeReplicationForVolume disables replication for a single volume
-// 1. Parse volume group ID to get array info
-// 2. Get the volume group
-// 3. Unassign protection policy from the volume group
+// disableVolumeReplicationForVolumeGroup disables replication for a volume group.
+// The role comes from the replication session (falling back to the volume group flag):
+//   - source: pause the session, unassign and delete the protection policy, then delete the unused replication rule
+//   - destination: once the source side has removed the session, delete the volume group and its protection policy
 func (s *CSIAddonsReplicationServer) disableVolumeReplicationForVolumeGroup(
 	ctx context.Context,
 	volumeGroupID string,
 ) (*csiaddonsreplication.DisableVolumeReplicationResponse, error) {
 	log := log.WithContext(ctx)
-	resp := csiaddonsreplication.DisableVolumeReplicationResponse{}
+	resp := &csiaddonsreplication.DisableVolumeReplicationResponse{}
 
-	array, vg, err := findArrayWithVolumeGroupID(ctx, s.service.Arrays(), volumeGroupID)
+	arr, vg, err := findArrayWithVolumeGroupID(ctx, s.service.Arrays(), volumeGroupID)
 	if err != nil {
 		// findArrayWithVolumeGroupID only errors when the volume group ID is empty
 		return nil, status.Errorf(codes.InvalidArgument, "failed to find array with volume group %s: %v", volumeGroupID, err)
 	}
 	if vg == nil {
 		log.Infof("DisableVolumeReplication: volume group %s not found on any array (already deleted)", volumeGroupID)
-		return &resp, nil
+		return resp, nil
 	}
 
-	// Determine if this is source or destination based on replication session role
-	// The session role is the authoritative source; the VG flag may be stale after unplanned failover
-	var destination bool
-	sess, sessErr := array.Client.GetReplicationSessionByLocalResourceID(ctx, vg.ID)
+	destination, sess, roleErr := volumeGroupRole(ctx, arr.Client, vg)
+	if roleErr != nil {
+		return nil, roleErr
+	}
+	log.Infof("DisableVolumeReplication: Disabling replication for volume group %s %s %s destination=%t", volumeGroupID, vg.Name,
+		arr.GlobalID, destination)
 
-	if sessErr == nil && sess.ID != "" {
-		// Session exists - determine role from session (authoritative)
-		// PowerStore may not update is_replication_destination flag after unplanned failover,
-		// so we trust the session role as the source of truth
-		sessionRole := gopowerstore.ReplicationRoleEnum(sess.Role)
-		destination = (sessionRole == gopowerstore.ReplicationRoleDestination)
+	switch {
+	case !destination:
+		err = disableSourceVolumeGroupReplication(ctx, arr, vg)
+	case sess.ID != "":
+		// Source-side cleanup has not completed yet; it removes the session, after which the destination is cleaned up.
+		log.Infof("DisableVolumeReplication: destination VG %s still has active session %s; returning success (cleanup pending on source side)", vg.ID, sess.ID)
+	default:
+		err = disableDestinationVolumeGroupReplication(ctx, arr, vg)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
 
-		log.Infof("DisableVolumeReplication: VG %s session %s state=%s role=%s -> destination=%t (vg.IsReplicationDestination=%t)",
-			vg.ID, sess.ID, sess.State, sess.Role, destination, vg.IsReplicationDestination)
+// volumeGroupRole reports whether the volume group is a replication destination, along with its replication session
+// (zero value if none). The session role is authoritative because PowerStore may not update
+// is_replication_destination after an unplanned failover; without a session the volume group flag is used.
+// Only a NotFound lookup means no session exists; any other lookup failure leaves the session state unknown,
+// so it is returned as codes.Unavailable and the caller retries instead of acting on it.
+func volumeGroupRole(ctx context.Context, client gopowerstore.Client, vg *gopowerstore.VolumeGroup) (bool, gopowerstore.ReplicationSession, error) {
+	log := log.WithContext(ctx)
+	sess, err := client.GetReplicationSessionByLocalResourceID(ctx, vg.ID)
+	if err != nil && !isNotFound(err) {
+		log.Errorf("volumeGroupRole: failed to look up replication session for VG %s: %v", vg.ID, err)
+		return false, gopowerstore.ReplicationSession{}, status.Errorf(codes.Unavailable, "failed to look up replication session for volume group %s: %v", vg.ID, err)
+	}
+	if err != nil || sess.ID == "" {
+		log.Infof("volumeGroupRole: No replication session found for VG %s (error: %v); using vg.IsReplicationDestination=%t",
+			vg.ID, err, vg.IsReplicationDestination)
+		return vg.IsReplicationDestination, gopowerstore.ReplicationSession{}, nil
+	}
 
-		if destination != vg.IsReplicationDestination {
-			log.Warnf("DisableVolumeReplication: VG %s flag mismatch - vg.IsReplicationDestination=%t but session role indicates destination=%t; using session role",
-				vg.ID, vg.IsReplicationDestination, destination)
+	destination := gopowerstore.ReplicationRoleEnum(sess.Role) == gopowerstore.ReplicationRoleDestination
+	log.Infof("volumeGroupRole: VG %s session %s state=%s role=%s -> destination=%t (vg.IsReplicationDestination=%t)",
+		vg.ID, sess.ID, sess.State, sess.Role, destination, vg.IsReplicationDestination)
+	if destination != vg.IsReplicationDestination {
+		log.Warnf("volumeGroupRole: VG %s flag mismatch - vg.IsReplicationDestination=%t but session role indicates destination=%t; using session role",
+			vg.ID, vg.IsReplicationDestination, destination)
+	}
+	return destination, sess, nil
+}
+
+// disableSourceVolumeGroupReplication removes the protection policy and unused replication rule of a source volume group.
+// If the policy was already unassigned by an earlier attempt, any leftovers are found by name ("pp-"/"rr-" + VG name).
+func disableSourceVolumeGroupReplication(ctx context.Context, arr *array.PowerStoreArray, vg *gopowerstore.VolumeGroup) error {
+	log := log.WithContext(ctx)
+	client := arr.Client
+	ppID := vg.ProtectionPolicyID
+
+	var pp gopowerstore.ProtectionPolicy
+	var err error
+	if ppID != "" {
+		pp, err = client.GetProtectionPolicy(ctx, ppID)
+		if err != nil {
+			log.Errorf("DisableVolumeReplication failed: Failed to get protection policy %s for volume group %s: %v", ppID, vg.ID, err)
+			if isNotFound(err) {
+				return status.Errorf(codes.NotFound, "protection policy %s for volume group %s not found: %v", ppID, vg.ID, err)
+			}
+			return status.Errorf(codes.Internal, "failed to get protection policy %s for volume group %s: %v", ppID, vg.ID, err)
+		}
+
+		// Failures pausing or unassigning do not stop the cleanup attempt
+		if err := ExecuteActionOnReplicationSession(ctx, arr, vg.ID, gopowerstore.RsActionPause); err != nil {
+			log.Warnf("DisableVolumeReplication: Failed to pause replication session for volume group %s: %v", vg.ID, err)
+		}
+		if err := unassignProtectionPolicyFromVolumeGroup(ctx, arr, vg); err != nil {
+			log.Warnf("Failed to unassign protection policy from volume group: %v", err)
 		}
 	} else {
-		// No session - fall back to VG flag
-		destination = vg.IsReplicationDestination
-		log.Infof("DisableVolumeReplication: No replication session found for VG %s (error: %v); using vg.IsReplicationDestination=%t",
-			vg.ID, sessErr, destination)
-	}
-
-	log.Infof("DisableVolumeReplication: Disabling replication for volume group %s %s %s destination=%t", volumeGroupID, vg.Name,
-		array.GlobalID, destination)
-
-	if destination {
-		// Check whether the replication session is still active.  If it is, source-side
-		// cleanup has not yet completed; returning Aborted causes the controller to retry
-		// after the source VGR's DisableVolumeReplication runs and removes the session.
-		if sess.ID != "" {
-			log.Infof("DisableVolumeReplication: destination VG %s still has active session %s; returning Aborted (source cleanup pending)", vg.ID, sess.ID)
-			return nil, status.Errorf(codes.OutOfRange, "destination VG %s still has active replication session %s; retry after source-side cleanup", vg.ID, sess.ID)
-		}
-		// Capture the PP ID before clearing so we can delete it after cleanup
-		originalPPID := vg.ProtectionPolicyID
-		// Session gone — safe to remove protection policy from VG and member volumes.
-		if vg.ProtectionPolicyID != "" {
-			log.Infof("DisableVolumeReplication: clearing protection policy %s from destination VG %s/%s on array %s",
-				vg.ProtectionPolicyID, vg.ID, vg.Name, array.GlobalID)
-			policyUpdate := gopowerstore.VolumeGroupChangePolicy{ProtectionPolicyID: ""}
-			_, err = array.Client.UpdateVolumeGroupProtectionPolicy(ctx, vg.ID, &policyUpdate)
-			if err != nil {
-				log.Errorf("DisableVolumeReplication: failed to clear protection policy from destination VG %s: %v", vg.ID, err)
-				return nil, status.Errorf(codes.Internal, "failed to clear protection policy from destination VG %s: %v", vg.ID, err)
-			}
-			log.Infof("DisableVolumeReplication: cleared protection policy from destination VG %s", vg.ID)
-		} else {
-			log.Infof("DisableVolumeReplication: destination VG %s/%s already has no protection policy", vg.ID, vg.Name)
-		}
-		// PowerStore forbids RemoveMembersFromVolumeGroup on destination VGs
-		// (IsReplicationDestination=true) even after the session and protection policy
-		// are gone.  Delete the VG directly instead — this mirrors deleteTargetArrayVolumeGroup
-		// and frees all member volumes from the VG so DeleteVolume can proceed.
-		_, delErr := array.Client.DeleteVolumeGroup(ctx, vg.ID)
-		if delErr != nil {
-			if apiError, ok := delErr.(gopowerstore.APIError); ok && apiError.NotFound() {
-				log.Infof("DisableVolumeReplication: destination VG %s already deleted", vg.ID)
-			} else {
-				log.Errorf("DisableVolumeReplication: failed to delete destination VG %s: %v", vg.ID, delErr)
-				return nil, status.Errorf(codes.Internal, "failed to delete destination VG %s: %v", vg.ID, delErr)
-			}
-		} else {
-			log.Infof("DisableVolumeReplication: deleted destination VG %s/%s", vg.ID, vg.Name)
-		}
-		// Clear protection-policy references from individual volumes so DeleteVolume succeeds.
-		emptyPolicy := ""
-		for _, vol := range vg.Volumes {
-			_, modErr := array.Client.ModifyVolume(ctx, &gopowerstore.VolumeModify{ProtectionPolicyID: &emptyPolicy}, vol.ID)
-			if modErr != nil {
-				log.Warnf("DisableVolumeReplication: could not clear protection policy from destination volume %s: %v", vol.ID, modErr)
-			} else {
-				log.Infof("DisableVolumeReplication: cleared protection policy from destination volume %s", vol.ID)
-			}
-		}
-		// Delete the protection policy — destination VGs have unique PPs that cannot be reused
-		if originalPPID != "" {
-			log.Infof("DisableVolumeReplication: deleting protection policy %s for destination VG %s", originalPPID, vg.ID)
-			_, ppDelErr := array.Client.DeleteProtectionPolicy(ctx, originalPPID)
-			if ppDelErr != nil {
-				log.Warnf("DisableVolumeReplication: failed to delete protection policy %s: %v", originalPPID, ppDelErr)
-			} else {
-				log.Infof("DisableVolumeReplication: deleted protection policy %s", originalPPID)
-			}
-		}
-		return &resp, nil
-	}
-
-	// If there is no protection policy ID, the PP was already deleted on a prior call.
-	// Check for an orphaned RR by name and delete it if no other PPs reference it.
-	if vg.ProtectionPolicyID == "" {
-		rrName := "rr-" + vg.Name
-		rr, rrErr := array.Client.GetReplicationRuleByName(ctx, rrName)
-		if rrErr == nil && rr.ID != "" && len(rr.ProtectionPolicies) == 0 {
-			log.Infof("DisableVolumeReplication: found orphaned replication rule %s (%s), attempting deletion", rrName, rr.ID)
-			_, rrDelErr := array.Client.DeleteReplicationRule(ctx, rr.ID)
-			if rrDelErr != nil {
-				if apiErr, ok := rrDelErr.(gopowerstore.APIError); ok && apiErr.NotFound() {
-					log.Infof("DisableVolumeReplication: orphaned RR %s already deleted", rr.ID)
-				} else {
-					log.Infof("DisableVolumeReplication: orphaned RR %s deletion blocked (session teardown in progress): %v; returning Unavailable for retry", rr.ID, rrDelErr)
-					return nil, status.Errorf(codes.Unavailable, "replication rule %s deletion blocked (session teardown in progress): %v", rr.ID, rrDelErr)
-				}
-			} else {
-				log.Infof("DisableVolumeReplication: deleted orphaned replication rule %s (%s)", rrName, rr.ID)
-			}
-		}
-		return &resp, nil
-	}
-
-	// Get the protection policy
-	pp, err := array.Client.GetProtectionPolicy(ctx, vg.ProtectionPolicyID)
-	if err != nil {
-		log.Errorf("DisableVolumeReplication failed: Failed to get protection policy %s for volume group %s: %v", vg.ProtectionPolicyID, volumeGroupID, err)
-		if apiErr, ok := err.(gopowerstore.APIError); ok && apiErr.NotFound() {
-			return nil, status.Errorf(codes.NotFound, "protection policy %s for volume group %s not found: %v", vg.ProtectionPolicyID, volumeGroupID, err)
-		}
-		return nil, status.Errorf(codes.Internal, "failed to get protection policy %s for volume group %s: %v", vg.ProtectionPolicyID, volumeGroupID, err)
-	}
-
-	// Pause replication session before deleting replication rules
-	log.Infof("Pausing replication session for volume group %s", vg.ID)
-	err = ExecuteActionOnReplicationSession(ctx, array, vg.ID, gopowerstore.RsActionPause)
-	if err != nil {
-		log.Warnf("DisableVolumeReplication: Failed to pause replication session for volume group %s: %v", vg.ID, err)
-		// Continue with deletion attempt even if pause fails
-	}
-
-	log.Infof("DisableVolumeReplication: Pause completed, proceeding with protection policy deletion for volume group %s", volumeGroupID)
-
-	// Unassign protection policy from volume group before deletion
-	if vg.ProtectionPolicyID != "" {
-		log.Infof("Unassigning protection policy %s from volume group %s", vg.ProtectionPolicyID, vg.ID)
-		err := unassignProtectionPolicyFromVolumeGroup(ctx, array, vg)
+		pp, err = client.GetProtectionPolicyByName(ctx, "pp-"+vg.Name)
 		if err != nil {
-			log.Warnf("Failed to unassign protection policy from volume group: %v", err)
-			// Continue with deletion attempt even if unassignment fails
-		} else {
-			log.Infof("Successfully unassigned protection policy from volume group %s", vg.ID)
-		}
-	}
-
-	// Clear the PP from individual volumes before deleting it — PowerStore blocks PP deletion
-	// while any volume still references it.
-	emptyPolicy := ""
-	for _, vol := range pp.Volumes {
-		_, modErr := array.Client.ModifyVolume(ctx, &gopowerstore.VolumeModify{ProtectionPolicyID: &emptyPolicy}, vol.ID)
-		if modErr != nil {
-			if apiErr, ok := modErr.(gopowerstore.APIError); ok && apiErr.NotFound() {
-				continue
+			if !isNotFound(err) {
+				log.Errorf("DisableVolumeReplication: failed to get protection policy pp-%s: %v", vg.Name, err)
+				return status.Errorf(codes.Internal, "failed to get protection policy pp-%s: %v", vg.Name, err)
 			}
-			log.Warnf("DisableVolumeReplication: could not clear protection policy from volume %s: %v", vol.ID, modErr)
+			pp = gopowerstore.ProtectionPolicy{}
+		}
+		if ppID = pp.ID; ppID == "" {
+			log.Infof("DisableVolumeReplication: no protection policy found for volume group %s", vg.ID)
 		}
 	}
 
-	// Delete the protection policy first (following pattern from DeleteStorageProtectionGroup)
-	log.Infof("Deleting protection policy %s for volume group %s", vg.ProtectionPolicyID, volumeGroupID)
-	_, err = array.Client.DeleteProtectionPolicy(ctx, vg.ProtectionPolicyID)
-	if err != nil {
-		log.Errorf("Failed to delete protection policy %s for volume group %s: %v", vg.ProtectionPolicyID, volumeGroupID, err)
-		return nil, status.Errorf(codes.Internal, "failed to delete protection policy %s for volume group %s: %v", vg.ProtectionPolicyID, volumeGroupID, err)
+	if ppID != "" {
+		clearProtectionPolicyFromVolumes(ctx, client, pp.Volumes)
+		if err := deleteProtectionPolicy(ctx, client, ppID); err != nil {
+			log.Errorf("Failed to delete protection policy %s for volume group %s: %v", ppID, vg.ID, err)
+			return status.Errorf(codes.Internal, "failed to delete protection policy %s for volume group %s: %v", ppID, vg.ID, err)
+		}
 	}
 
-	log.Infof("DisableVolumeReplication: Protection policy deletion completed, proceeding with replication rule cleanup for volume group %s", volumeGroupID)
-
-	// Now delete the replication rules (only if they have no protection policies associated)
+	// Replication rules can only be deleted once no protection policy references them
 	for _, rule := range pp.ReplicationRules {
-		log.Infof("Deleting target replication rule %s for volume group %s", rule.ID, volumeGroupID)
-
-		// Check if the rule has any protection policies associated
-		rr, err := array.Client.GetReplicationRule(ctx, rule.ID)
+		rr, err := client.GetReplicationRule(ctx, rule.ID)
 		if err != nil {
 			log.Warnf("Failed to get replication rule %s for checking: %v", rule.ID, err)
 			continue
 		}
+		if err := deleteReplicationRuleIfUnused(ctx, client, rule.ID, rr); err != nil {
+			return err
+		}
+	}
+	if vg.ProtectionPolicyID == "" && len(pp.ReplicationRules) == 0 {
+		if rr, err := client.GetReplicationRuleByName(ctx, "rr-"+vg.Name); err == nil && rr.ID != "" {
+			return deleteReplicationRuleIfUnused(ctx, client, rr.ID, rr)
+		}
+	}
+	return nil
+}
 
-		if len(rr.ProtectionPolicies) == 0 {
-			_, rrDelErr := array.Client.DeleteReplicationRule(ctx, rule.ID)
-			if rrDelErr != nil {
-				if apiErr, ok := rrDelErr.(gopowerstore.APIError); ok && apiErr.NotFound() {
-					log.Infof("DisableVolumeReplication: RR %s already deleted", rule.ID)
-				} else {
-					log.Infof("DisableVolumeReplication: RR %s deletion blocked (session teardown in progress): %v; returning Unavailable for retry", rule.ID, rrDelErr)
-					return nil, status.Errorf(codes.Unavailable, "replication rule %s deletion blocked (session teardown in progress): %v", rule.ID, rrDelErr)
-				}
-			} else {
-				log.Infof("Successfully deleted replication rule %s", rule.ID)
-			}
-		} else {
-			log.Warnf("Skipping replication rule %s as it still has %d protection policies associated", rule.ID, len(rr.ProtectionPolicies))
+// disableDestinationVolumeGroupReplication deletes a destination volume group once its replication session is gone.
+// PowerStore forbids RemoveMembersFromVolumeGroup on destination VGs (IsReplicationDestination=true) even after the
+// session and protection policy are gone, so the VG is deleted directly, which frees its member volumes so
+// DeleteVolume can proceed. The destination's protection policy is unique to it and is deleted as well.
+func disableDestinationVolumeGroupReplication(ctx context.Context, arr *array.PowerStoreArray, vg *gopowerstore.VolumeGroup) error {
+	log := log.WithContext(ctx)
+	client := arr.Client
+	ppID := vg.ProtectionPolicyID
+
+	if ppID != "" {
+		if err := unassignProtectionPolicyFromVolumeGroup(ctx, arr, vg); err != nil {
+			log.Errorf("DisableVolumeReplication: failed to clear protection policy from destination VG %s: %v", vg.ID, err)
+			return status.Errorf(codes.Internal, "failed to clear protection policy from destination VG %s: %v", vg.ID, err)
 		}
 	}
 
-	return &resp, nil
+	if _, err := client.DeleteVolumeGroup(ctx, vg.ID); err != nil && !isNotFound(err) {
+		log.Errorf("DisableVolumeReplication: failed to delete destination VG %s: %v", vg.ID, err)
+		return status.Errorf(codes.Internal, "failed to delete destination VG %s: %v", vg.ID, err)
+	}
+	log.Infof("DisableVolumeReplication: deleted destination VG %s/%s", vg.ID, vg.Name)
+
+	clearProtectionPolicyFromVolumes(ctx, client, vg.Volumes)
+	if ppID != "" {
+		if err := deleteProtectionPolicy(ctx, client, ppID); err != nil {
+			log.Warnf("DisableVolumeReplication: failed to delete protection policy %s: %v", ppID, err)
+		}
+	}
+	return nil
+}
+
+// clearProtectionPolicyFromVolumes detaches the protection policy from each volume, because PowerStore blocks
+// deleting a policy (and later the volumes) while volumes still reference it. Failures are logged, not returned.
+func clearProtectionPolicyFromVolumes(ctx context.Context, client gopowerstore.Client, vols []gopowerstore.Volume) {
+	emptyPolicy := ""
+	for _, vol := range vols {
+		_, err := client.ModifyVolume(ctx, &gopowerstore.VolumeModify{ProtectionPolicyID: &emptyPolicy}, vol.ID)
+		if err != nil && !isNotFound(err) {
+			log.WithContext(ctx).Warnf("DisableVolumeReplication: could not clear protection policy from volume %s: %v", vol.ID, err)
+		}
+	}
+}
+
+// deleteProtectionPolicy deletes a protection policy, treating an already-deleted policy as success.
+func deleteProtectionPolicy(ctx context.Context, client gopowerstore.Client, ppID string) error {
+	log := log.WithContext(ctx)
+	log.Infof("DisableVolumeReplication: deleting protection policy %s", ppID)
+	if _, err := client.DeleteProtectionPolicy(ctx, ppID); err != nil {
+		if isNotFound(err) {
+			log.Infof("DisableVolumeReplication: protection policy %s already deleted", ppID)
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// deleteReplicationRuleIfUnused deletes a replication rule that no protection policy references. A deletion
+// failure means the session is still being torn down, so Unavailable is returned and the caller retries.
+func deleteReplicationRuleIfUnused(ctx context.Context, client gopowerstore.Client, id string, rr gopowerstore.ReplicationRule) error {
+	log := log.WithContext(ctx)
+	if len(rr.ProtectionPolicies) > 0 {
+		log.Warnf("Skipping replication rule %s as it still has %d protection policies associated", id, len(rr.ProtectionPolicies))
+		return nil
+	}
+	if _, err := client.DeleteReplicationRule(ctx, id); err != nil {
+		if isNotFound(err) {
+			log.Infof("DisableVolumeReplication: RR %s already deleted", id)
+			return nil
+		}
+		log.Infof("DisableVolumeReplication: RR %s deletion blocked (session teardown in progress): %v; returning Unavailable for retry", id, err)
+		return status.Errorf(codes.Unavailable, "replication rule %s deletion blocked (session teardown in progress): %v", id, err)
+	}
+	log.Infof("Successfully deleted replication rule %s", id)
+	return nil
+}
+
+// isNotFound reports whether err is a PowerStore API "not found" error.
+func isNotFound(err error) bool {
+	apiErr, ok := err.(gopowerstore.APIError)
+	return ok && apiErr.NotFound()
 }
 
 // PromoteVolume promotes a volume to primary.
@@ -1619,9 +1619,9 @@ func (s *CSIAddonsReplicationServer) resyncVolumeForVolume(
 			return &csiaddonsreplication.ResyncVolumeResponse{Ready: false}, nil
 		}
 		if localIsSecondary {
-			// Without force, error out with OutOfRange as suggested by Nick. This adds volume is degraded msg to VR
-			log.Infof("ResyncVolumeForVolume: Session %s is Failed_Over with role Destination; returning error and waiting for Source-side Resync", replicationSession.ID)
-			return nil, status.Errorf(codes.OutOfRange, "replication session %s is in Failed_Over state and local is Destination; waiting for Source-side Resync", replicationSession.ID)
+			// Without force, Ready: false as suggested by Nick.
+			log.Infof("ResyncVolumeForVolume: Session %s is Failed_Over with role Destination; returning Ready: false and waiting for Source-side Resync", replicationSession.ID)
+			return &csiaddonsreplication.ResyncVolumeResponse{Ready: false}, nil
 		}
 		return nil, status.Errorf(codes.FailedPrecondition, "replication session %s is in Failed_Over state, use force=true to attempt sync", replicationSession.ID)
 
@@ -1735,9 +1735,9 @@ func (s *CSIAddonsReplicationServer) resyncVolumeForVolumeGroup(ctx context.Cont
 			return &csiaddonsreplication.ResyncVolumeResponse{Ready: false}, nil
 		}
 		// Session role is Destination (old primary)
-		// Error out with OutOfRange as suggested by Nick. This adds volume is degraded msg to VR
-		log.Infof("resyncVolumeForVolumeGroup: Session %s is Failed_Over with role Destination; returning error and waiting for Source-side Reprotect", replicationSession.ID)
-		return nil, status.Errorf(codes.OutOfRange, "replication session %s is in Failed_Over state and local is Destination; waiting for Source-side Resync", replicationSession.ID)
+		// Return Ready: false as suggested by Nick.
+		log.Infof("resyncVolumeForVolumeGroup: Session %s is Failed_Over with role Destination; returning Ready: false and waiting for Source-side Reprotect", replicationSession.ID)
+		return &csiaddonsreplication.ResyncVolumeResponse{Ready: false}, nil
 
 	case gopowerstore.RsStateFailingOver, gopowerstore.RsStateFailingOverForDR:
 		// Failover is in progress - cannot resync yet
@@ -1852,31 +1852,37 @@ func (s *CSIAddonsReplicationServer) getVolumeReplicationInfoForVolume(
 	// Map replication session state to CSI-Addons status
 	statusVal, statusMessage := mapReplicationSessionStateToStatus(replicationSession.State)
 
-	// Build response
+	// Parse LastSyncTimestamp and build response
+	var lastSyncTime *timestamppb.Timestamp
+	if replicationSession.LastSyncTimestamp != "" {
+		parsedTime, err := time.Parse(time.RFC3339, replicationSession.LastSyncTimestamp)
+		if err != nil {
+			log.Warnf("GetVolumeReplicationInfo: Failed to parse LastSyncTimestamp %s: %v", replicationSession.LastSyncTimestamp, err)
+			// Leave lastSyncTime as nil if parsing fails
+		} else {
+			lastSyncTime = timestamppb.New(parsedTime)
+		}
+	}
+
 	response := &csiaddonsreplication.GetVolumeReplicationInfoResponse{
+		LastSyncTime:  lastSyncTime,
 		Status:        statusVal,
 		StatusMessage: statusMessage,
 	}
 
-	// Set LastSyncTime based on state
 	switch replicationSession.State {
 	case gopowerstore.RsStateOk:
-		// Synchronized - report current time as last sync
-		response.LastSyncTime = timestamppb.Now()
+		// Synchronized - use the actual last sync time from the session
 		log.Infof("GetVolumeReplicationInfo: Session %s is healthy and synchronized", replicationSession.ID)
 
 	case gopowerstore.RsStateFailedOver:
 		// Failed over - volume is now primary on this side, but replication is degraded
-		// Report current time since this side is active
-		response.LastSyncTime = timestamppb.Now()
 		log.Infof("GetVolumeReplicationInfo: Session %s has failed over, now primary on this array", replicationSession.ID)
 
 	case gopowerstore.RsStateSynchronizing, gopowerstore.RsStateInitializing, gopowerstore.RsStateResuming, gopowerstore.RsStateReprotecting:
-		// Sync in progress - don't set LastSyncTime until complete
 		log.Infof("GetVolumeReplicationInfo: Session %s is syncing (state: %s)", replicationSession.ID, replicationSession.State)
 
 	case gopowerstore.RsStateFailingOver, gopowerstore.RsStateFailingOverForDR:
-		// Failover in progress - don't set LastSyncTime during transition
 		log.Infof("GetVolumeReplicationInfo: Session %s is failing over (state: %s)", replicationSession.ID, replicationSession.State)
 
 	default:
@@ -1913,29 +1919,38 @@ func (s *CSIAddonsReplicationServer) getVolumeReplicationInfoForVolumeGroup(
 		log.Errorf("getVolumeReplicationInfoForVolumeGroup: Failed to get replication session for VolumeGroup %s: %v", vg.ID, err)
 		return nil, status.Errorf(codes.FailedPrecondition, "no replication session found for volume group %s: %v", vg.ID, err)
 	}
-	log.Infof("getVolumeReplicationInfoForVolumeGroup: session %s role %s state %s type %s",
-		replicationSession.ID, replicationSession.Role, replicationSession.State, replicationSession.Type)
+
+	// Parse LastSyncTimestamp and build response
+	var lastSyncTime *timestamppb.Timestamp
+	if replicationSession.LastSyncTimestamp != "" {
+		parsedTime, err := time.Parse(time.RFC3339, replicationSession.LastSyncTimestamp)
+		if err != nil {
+			log.Warnf("getVolumeReplicationInfoForVolumeGroup: Failed to parse LastSyncTimestamp %s: %v", replicationSession.LastSyncTimestamp, err)
+			// Leave lastSyncTime as nil if parsing fails
+		} else {
+			lastSyncTime = timestamppb.New(parsedTime)
+		}
+	}
+	log.Infof("getVolumeReplicationInfoForVolumeGroup: session %s role %s state %s type %s lastSyncTime %v",
+		replicationSession.ID, replicationSession.Role, replicationSession.State, replicationSession.Type, lastSyncTime)
 
 	// Map replication session state to CSI-Addons status
 	statusVal, statusMessage := mapReplicationSessionStateToStatus(replicationSession.State)
 
 	// Build response
 	response := &csiaddonsreplication.GetVolumeReplicationInfoResponse{
+		LastSyncTime:  lastSyncTime,
 		Status:        statusVal,
 		StatusMessage: statusMessage,
 	}
 
-	// Set LastSyncTime based on state
 	switch replicationSession.State {
 	case gopowerstore.RsStateOk:
-		// Synchronized - report current time as last sync
-		response.LastSyncTime = timestamppb.Now()
+		// Synchronized - use the actual last sync time from the session
 		log.Infof("getVolumeReplicationInfoForVolumeGroup: Session %s is healthy and synchronized", replicationSession.ID)
 
 	case gopowerstore.RsStateFailedOver:
 		// Failed over - volume is now primary on this side, but replication is degraded
-		// Report current time since this side is active
-		response.LastSyncTime = timestamppb.Now()
 		log.Infof("getVolumeReplicationInfoForVolumeGroup: Session %s has failed over, now primary on this array", replicationSession.ID)
 
 	case gopowerstore.RsStateSynchronizing, gopowerstore.RsStateInitializing, gopowerstore.RsStateResuming, gopowerstore.RsStateReprotecting:
@@ -2343,10 +2358,6 @@ func (s *CSIAddonsVolumeGroupServer) CreateVolumeGroup(ctx context.Context,
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "CreateVolumeGroup failed: sourceArray %s not found", sourceArrayID)
 	}
-	_, ok = arrays[targetArrayID]
-	if !ok {
-		return nil, status.Errorf(codes.NotFound, "CreateVolumeGroup failed: targetArray %s not found", targetArrayID)
-	}
 
 	// Check if the first volume is a replication destination (unplanned failover scenario).
 	// In an unplanned failover, the VGRC's "source" array may already hold destination volumes
@@ -2396,9 +2407,6 @@ func (s *CSIAddonsVolumeGroupServer) CreateVolumeGroup(ctx context.Context,
 	case sourceArrayID:
 		workingArray = sourceArray
 		log.Infof("Volumes belong to source array %s", sourceArrayID)
-	case targetArrayID:
-		workingArray = arrays[targetArrayID]
-		log.Infof("Volumes belong to target array %s (failover scenario)", targetArrayID)
 	default:
 		if arr, exists := arrays[referenceArrayID]; exists {
 			workingArray = arr
@@ -3005,5 +3013,111 @@ func (s *CSIAddonsVolumeGroupServer) deleteArrayVolumeGroup(ctx context.Context,
 	}
 
 	log.Infof("deleteArrayVolumeGroup %s %s succeeded", arrayVG.Name, arrayVG.ID)
+	return nil
+}
+
+// deleteReplicationTargetVolumeGroup cleans up a replication target volume group so that the replication
+// target volumes it contains can be deleted. It is called by deleteISCSIVolume when removing a volume from
+// its volume group fails, and err is that original failure.
+//
+// It is required because RamenDR expects DisableVolumeReplication for a volume group to succeed on the
+// target side before the source side has deleted the volume group on the source array. As a result the
+// target volume group (and its protection policy) is still in place when the target volumes are deleted,
+// and PowerStore does not allow members to be removed from a replication destination volume group.
+// Once the replication session has eventually been deleted on the source side, this function deletes the
+// protection policy and the target volume group, which frees the volumes so they can be deleted.
+//
+// The volume group is only cleaned up when it is the single volume group of the volume,
+// it follows the naming convention for the target VolumeGroup, a refetch confirms it is a replication
+// destination (IsReplicationDestination), and no replication session
+// remains for it. In every other case nothing is changed and the original err is returned, so the caller
+// reports the real failure and the delete is retried until the source side has terminated the session.
+func deleteReplicationTargetVolumeGroup(ctx context.Context, arr *array.PowerStoreArray, vgs gopowerstore.VolumeGroups, err error) error {
+	log := log.WithContext(ctx)
+	// On every skip path the original error is returned unchanged so the caller reports the real failure.
+	if len(vgs.VolumeGroup) != 1 {
+		log.Infof("deleteReplicationTargetVolumeGroup: %d volume groups found, cannot clean them up", len(vgs.VolumeGroup))
+		return err
+	}
+	vg := vgs.VolumeGroup[0]
+	log.Infof("deleteReplicationTargetVolumeGroup: volume group %s (%s) after error: %v", vg.Name, vg.ID, err)
+
+	cluster, clusterErr := arr.GetClient().GetCluster(ctx)
+	if clusterErr != nil {
+		log.Errorf("deleteReplicationTargetVolumeGroup: volume group %s (%s) was not deleted because the cluster lookup failed: %v", vg.Name, vg.ID, clusterErr)
+		return err
+	}
+	if !strings.Contains(vg.Name, cluster.Name) {
+		log.Infof("deleteReplicationTargetVolumeGroup: volume group %s does not contain cluster name %s, skipping cleanup", vg.Name, cluster.Name)
+		return err
+	}
+	fresh, getErr := arr.GetClient().GetVolumeGroup(ctx, vg.ID)
+	if getErr != nil {
+		log.Errorf("deleteReplicationTargetVolumeGroup: volume group %s (%s) was not deleted because it could not be refetched: %v", vg.Name, vg.ID, getErr)
+		return err
+	}
+	vg = fresh
+	if !vg.IsReplicationDestination {
+		log.Infof("deleteReplicationTargetVolumeGroup: volume group %s (%s) is not a replication destination, skipping cleanup", vg.Name, vg.ID)
+		return err
+	}
+
+	if vg.ProtectionPolicyID != "" {
+		// A session can only be found through the volume group (sessions do not reference the protection
+		// policy). While one exists the source side is still replicating, so the policy must not be touched.
+		sess, sessErr := arr.GetClient().GetReplicationSessionByLocalResourceID(ctx, vg.ID)
+		if sessErr == nil && sess.ID != "" {
+			log.Errorf("deleteReplicationTargetVolumeGroup: volume group %s (%s) was not deleted because replication session %s (state=%s, role=%s) for protection policy %s is still active; the source side must terminate it first",
+				vg.Name, vg.ID, sess.ID, sess.State, sess.Role, vg.ProtectionPolicyID)
+			return fmt.Errorf("cannot delete replication target volume group %s: replication session %s is still active (state=%s, role=%s)", vg.ID, sess.ID, sess.State, sess.Role)
+		}
+		if apiError, ok := sessErr.(gopowerstore.APIError); !ok || !apiError.NotFound() {
+			log.Errorf("deleteReplicationTargetVolumeGroup: volume group %s (%s) was not deleted because the replication session lookup failed: %v", vg.Name, vg.ID, sessErr)
+			return fmt.Errorf("cannot delete replication target volume group %s: failed to look up replication session: %w", vg.ID, sessErr)
+		}
+		log.Infof("deleteReplicationTargetVolumeGroup: no replication session found for volume group %s, the source side has terminated it", vg.ID)
+
+		log.Infof("deleteReplicationTargetVolumeGroup: clearing protection policy %s from volume group %s (%s)", vg.ProtectionPolicyID, vg.Name, vg.ID)
+		policyUpdate := gopowerstore.VolumeGroupChangePolicy{ProtectionPolicyID: ""}
+		_, unassignErr := arr.GetClient().UpdateVolumeGroupProtectionPolicy(ctx, vg.ID, &policyUpdate)
+		if unassignErr != nil {
+			log.Errorf("deleteReplicationTargetVolumeGroup: volume group %s (%s) was not deleted because protection policy %s could not be cleared from it: %v",
+				vg.Name, vg.ID, vg.ProtectionPolicyID, unassignErr)
+			return fmt.Errorf("cannot delete replication target volume group %s: failed to clear protection policy %s: %w", vg.ID, vg.ProtectionPolicyID, unassignErr)
+		}
+		emptyPolicy := ""
+		for _, vol := range vg.Volumes {
+			log.Infof("deleteReplicationTargetVolumeGroup: clearing protection policy from volume %s (%s) of volume group %s", vol.Name, vol.ID, vg.ID)
+			if _, modErr := arr.GetClient().ModifyVolume(ctx, &gopowerstore.VolumeModify{ProtectionPolicyID: &emptyPolicy}, vol.ID); modErr != nil {
+				log.Errorf("deleteReplicationTargetVolumeGroup: volume group %s (%s) was not deleted because protection policy could not be cleared from volume %s (%s): %v",
+					vg.Name, vg.ID, vol.Name, vol.ID, modErr)
+				return fmt.Errorf("cannot delete replication target volume group %s: failed to clear protection policy from volume %s: %w", vg.ID, vol.ID, modErr)
+			}
+		}
+		log.Infof("deleteReplicationTargetVolumeGroup: cleared protection policy %s from volume group %s, deleting the policy", vg.ProtectionPolicyID, vg.ID)
+		_, ppErr := arr.GetClient().DeleteProtectionPolicy(ctx, vg.ProtectionPolicyID)
+		if ppErr != nil {
+			if apiError, ok := ppErr.(gopowerstore.APIError); ok && apiError.NotFound() {
+				log.Infof("deleteReplicationTargetVolumeGroup: protection policy %s already deleted", vg.ProtectionPolicyID)
+			} else {
+				log.Errorf("deleteReplicationTargetVolumeGroup: volume group %s (%s) was not deleted because its protection policy %s could not be deleted: %v",
+					vg.Name, vg.ID, vg.ProtectionPolicyID, ppErr)
+				return fmt.Errorf("cannot delete replication target volume group %s: failed to delete protection policy %s: %w", vg.ID, vg.ProtectionPolicyID, ppErr)
+			}
+		} else {
+			log.Infof("deleteReplicationTargetVolumeGroup: deleted protection policy %s", vg.ProtectionPolicyID)
+		}
+	}
+
+	_, delErr := arr.GetClient().DeleteVolumeGroup(ctx, vg.ID)
+	if delErr != nil {
+		if apiError, ok := delErr.(gopowerstore.APIError); ok && apiError.NotFound() {
+			log.Infof("deleteReplicationTargetVolumeGroup: volume group %s already deleted", vg.ID)
+			return nil
+		}
+		log.Errorf("deleteReplicationTargetVolumeGroup: failed to delete volume group %s: %v", vg.ID, delErr)
+		return fmt.Errorf("failed to delete replication target volume group %s: %w", vg.ID, delErr)
+	}
+	log.Infof("deleteReplicationTargetVolumeGroup: deleted replication target volume group %s (%s)", vg.Name, vg.ID)
 	return nil
 }

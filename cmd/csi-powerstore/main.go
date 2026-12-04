@@ -310,9 +310,12 @@ func main() {
 	viper.SetConfigFile(configPath)
 	viper.SetConfigType("yaml")
 	viper.WatchConfig()
-	viper.OnConfigChange(func(e fsnotify.Event) {
+	// Coalesce the burst of fsnotify events a Secret update raises into one reload, and never run
+	// two reloads at the same time.
+	configReloader := newDebouncedReloader(configReloadDebounce, func(e fsnotify.Event) {
 		handleConfigChange(e, mode, f, configPath, metricsRegistry, metricsEnabled, metricsServer, &metricsStateMu, &metricsState, sharedMetadataChecker, controllerService, groupControllerService, nodeService, monitorService)
 	})
+	viper.OnConfigChange(configReloader.Trigger)
 
 	InterceptorsList := []grpc.UnaryServerInterceptor{
 		interceptors.NewCustomSerialLock(mode),
@@ -359,7 +362,7 @@ func main() {
 	}
 
 	// Graceful shutdown handling
-	setupGracefulShutdown(mode, &metricsStateMu, &metricsState, controllerService)
+	setupGracefulShutdown(mode, &metricsStateMu, &metricsState, controllerService, groupControllerService, nodeService)
 
 	log.WithFields(log.Fields{
 		log.FieldComponent: "driver",
@@ -384,9 +387,18 @@ func handleConfigChange(e fsnotify.Event, mode string, f fs.Interface, configPat
 			log.FieldComponent: "driver",
 			log.FieldOperation: "ConfigChange",
 		}).Info("reloading arrays for controller and group controller services")
-		err := controllerService.UpdateArrays(configPath, f, metricsRegistry)
-		if err != nil {
-			log.Fatalf("couldn't initialize arrays in controller service: %s", err.Error())
+
+		// CG-5: Use ZoneAwareReload for graceful config reload. On failure, the previous
+		// valid configuration is retained, a Warning K8s event is emitted, and the driver
+		// does NOT terminate (unlike the previous log.Fatalf behavior). Nothing else is
+		// touched, so the controller and group controller keep the same previous configuration.
+		if err := controllerService.ZoneAwareReload(configPath, f, metricsRegistry); err != nil {
+			log.WithFields(log.Fields{
+				log.FieldComponent: "driver",
+				log.FieldOperation: "ConfigChange",
+				log.FieldError:     err.Error(),
+			}).Error("controller config reload failed; previous configuration retained for the controller and group controller services")
+			return
 		}
 		if monitorService != nil {
 			monitorService.SetArrays(controllerService.Arrays())
@@ -396,14 +408,27 @@ func handleConfigChange(e fsnotify.Event, mode string, f fs.Interface, configPat
 			log.FieldComponent: "driver",
 			log.FieldOperation: "ConfigChange",
 		}).Info("controller service arrays reloaded successfully")
-		err = groupControllerService.UpdateArrays(configPath, f, metricsRegistry)
-		if err != nil {
-			log.Fatalf("couldn't initialize arrays in group controller service: %s", err.Error())
+
+		// The group controller takes exactly the arrays the controller just loaded instead of
+		// parsing the file a second time, so the two services cannot end up on different
+		// configurations because only one of the reloads failed.
+		if groupControllerService != nil {
+			groupControllerService.ApplyArrays(controllerService.Arrays(), controllerService.DefaultArray())
+			log.WithFields(log.Fields{
+				log.FieldComponent: "driver",
+				log.FieldOperation: "ConfigChange",
+			}).Info("group controller service arrays reloaded successfully")
 		}
-		log.WithFields(log.Fields{
-			log.FieldComponent: "driver",
-			log.FieldOperation: "ConfigChange",
-		}).Info("group controller service arrays reloaded successfully")
+
+		// FR-3: ZoneAwareReload now calls BuildPools internally (before returning) to
+		// minimise the window where s.Arrays() returns new arrays but pool membership is
+		// stale. RefreshCapacity is still run here to update capacity caches for the
+		// newly rebuilt pool.
+		if controllerService.ZonePoolMgr != nil {
+			refreshCtx, refreshCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			controllerService.ZonePoolMgr.RefreshCapacity(refreshCtx)
+			refreshCancel()
+		}
 		if metricsEnabled {
 			metricsStateMu.Lock()
 			*metricsState = metricsruntime.StartCollectors(context.Background(), metricsRegistry, metricsServer, mode, controllerService.Arrays(), *metricsState, sharedMetadataChecker)
@@ -414,9 +439,15 @@ func handleConfigChange(e fsnotify.Event, mode string, f fs.Interface, configPat
 			log.FieldComponent: "driver",
 			log.FieldOperation: "ConfigChange",
 		}).Info("reloading arrays for node service")
-		err := nodeService.UpdateArrays(configPath, f, metricsRegistry)
-		if err != nil {
-			log.Fatalf("couldn't initialize arrays in node service: %s", err.Error())
+		// CG-5 / FR-1-B: ZoneAwareReload emits a K8s Warning event on failure and retains the
+		// previous valid config without terminating.
+		if err := nodeService.ZoneAwareReload(configPath, f, metricsRegistry); err != nil {
+			log.WithFields(log.Fields{
+				log.FieldComponent: "driver",
+				log.FieldOperation: "ConfigChange",
+				log.FieldError:     err.Error(),
+			}).Error("node config reload failed; previous configuration retained")
+			return
 		}
 		log.WithFields(log.Fields{
 			log.FieldComponent: "driver",
@@ -431,7 +462,7 @@ func handleConfigChange(e fsnotify.Event, mode string, f fs.Interface, configPat
 }
 
 // setupGracefulShutdown sets up graceful shutdown signal handling
-func setupGracefulShutdown(mode string, metricsStateMu *sync.Mutex, metricsState **metricsruntime.RuntimeState, controllerService *controller.Service) {
+func setupGracefulShutdown(mode string, metricsStateMu *sync.Mutex, metricsState **metricsruntime.RuntimeState, controllerService *controller.Service, groupControllerService *groupcontroller.Service, nodeService *node.Service) {
 	go func() {
 		sigChan := make(chan os.Signal, 1)
 		signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGINT)
@@ -442,9 +473,15 @@ func setupGracefulShutdown(mode string, metricsStateMu *sync.Mutex, metricsState
 			*metricsState = nil
 		}
 		metricsStateMu.Unlock()
-		// Shutdown controller service to stop EventBroadcaster goroutines
+		// Shutdown services to stop EventBroadcaster goroutines
 		if controllerService != nil {
 			controllerService.Shutdown()
+		}
+		if groupControllerService != nil {
+			groupControllerService.Shutdown()
+		}
+		if nodeService != nil {
+			nodeService.Shutdown()
 		}
 		log.WithFields(log.Fields{
 			log.FieldComponent: "driver",
@@ -526,6 +563,44 @@ func initControllerService(f fs.Interface, configPath string, metricsRegistry pr
 		return nil, fmt.Errorf("couldn't create controller service: %v", err)
 	}
 
+	// FR-1-A / FG-09: emit Warning K8s events for any zones rejected by protocol-homogeneity
+	// validation at startup. UpdateArrays (called above) populates lastRejectedZones; Init()
+	// creates the EventRecorder. Both must complete before this call.
+	cs.EmitStartupZoneValidationEvents()
+
+	// FR-3: Initialize zone-pool manager for multi-system capacity-based selection.
+	// The manager builds zone pools from the array configuration and starts a
+	// background capacity refresh loop driven by capacity-poll-interval (FG-08).
+	pollInterval := controller.ParseCapacityPollInterval()
+	zpm := controller.NewZonePoolManager(pollInterval, cs.Arrays)
+	// FR-4: expose the Multi-AZ Prometheus metrics (dell_csi_powerstore_*) on the shared registry.
+	if metricsRegistry != nil {
+		if zoneMetrics, metricsErr := controller.NewZoneMetrics(metricsRegistry); metricsErr != nil {
+			log.WithFields(log.Fields{
+				log.FieldComponent: "driver",
+				log.FieldOperation: "InitControllerService",
+				log.FieldError:     metricsErr.Error(),
+			}).Warn("multi-az metrics unavailable; continuing without them")
+		} else {
+			zpm.SetMetrics(zoneMetrics)
+		}
+	}
+	zpm.BuildPools(cs.Arrays())
+
+	// FR-3-C, ER §2.5: wire the system-unavailable notifier BEFORE Start() so that the
+	// synchronous RefreshCapacity call inside Start() (which performs the first capacity poll)
+	// can fire the notifier immediately if any system is unreachable at driver startup.
+	// Wiring after Start() would silently drop startup-phase unavailability events — the
+	// wasReachable guard would consume the first-transition edge before the notifier is set.
+	// The closure captures cs so it can call emitDriverSelfEvent without coupling ZonePoolManager
+	// to the Kubernetes client.
+	zpm.SetSystemUnavailableNotifier(func(zone, systemID, reason string) {
+		cs.EmitZoneSystemUnavailableEvent(zone, systemID, reason)
+	})
+
+	zpm.Start(context.Background())
+	cs.ZonePoolMgr = zpm
+
 	return cs, nil
 }
 
@@ -591,6 +666,12 @@ const usage = `
 	  X_CSI_POWERSTORE_NODE_NAME_PREFIX
 		  Specifies prefix which will be used when registering node
 		  on PowerStore array
+
+	  X_CSI_POWERSTORE_ZONE_TOPOLOGY_KEY
+		  Specifies the topology key used to extract the zone from node
+		  topology segments and AccessibilityRequirements.
+
+		  The default value is topology.kubernetes.io/zone.
 
 	  X_CSI_POWERSTORE_NODE_CHROOT_PATH
 		  Specifies path to chroot where to execute iSCSI commands

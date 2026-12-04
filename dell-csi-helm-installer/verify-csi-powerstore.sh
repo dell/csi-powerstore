@@ -11,7 +11,7 @@
 # verify-csi-powerstore method
 function verify-csi-powerstore() {
   verify_k8s_versions "1.35" "1.37"
-  verify_openshift_versions "4.19" "4.22"
+  verify_openshift_versions "4.18" "5.0"
   verify_namespace "${NS}"
   verify_required_secrets "${RELEASE}-config"
   verify_alpha_snap_resources
