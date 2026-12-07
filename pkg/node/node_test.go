@@ -2896,13 +2896,13 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 
 				// Metadata file exists from staging while auto-select was enabled
 				metadataPath := stagingPath + ".nfs-autoselect.json"
-				metadataJSON := `{"nasIP":"10.20.30.40","exportID":"export-1","discoveredNodeIP":"10.247.97.234","nasName":"my-nas-name","hostsListType":"RWRootHosts"}`
+				metadataJSON := `{"nasIP":"10.20.30.40","exportID":"export-1","discoveredNodeIP":"192.0.2.234","nasName":"my-nas-name","hostsListType":"RWRootHosts"}`
 				fsMock.On("ReadFile", metadataPath).Return([]byte(metadataJSON), nil)
 				fsMock.On("Remove", metadataPath).Return(nil)
 
 				// ModifyNFSExport on clientMock to remove the host entry
 				clientMock.On("ModifyNFSExport", mock.Anything, mock.MatchedBy(func(req *gopowerstore.NFSExportModify) bool {
-					return len(req.RemoveRWRootHosts) == 1 && req.RemoveRWRootHosts[0] == "10.247.97.234/255.255.255.255"
+					return len(req.RemoveRWRootHosts) == 1 && req.RemoveRWRootHosts[0] == "192.0.2.234/255.255.255.255"
 				}), "export-1").Return(gopowerstore.CreateResponse{}, nil)
 
 				// Explicitly disable nfsAutoSelect on node service (simulating restart with flag disabled)
@@ -6021,7 +6021,7 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 		// Issue #887: NFS auto-select attachment-validation fix.
 		// The discovered storage-NIC IP (not the management IP) is added to the export during stage.
 		ginkgo.When("NFS auto-select is enabled [NFS]", func() {
-			const discoveredIP = "10.247.100.5"
+			const discoveredIP = "192.0.2.105"
 			const stagingMetaPath = nodeStagePrivateDir + ".nfs-autoselect.json"
 
 			ginkgo.BeforeEach(func() {
@@ -6044,7 +6044,7 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 				// Metadata file is present and records the discovered IP.
 				metaBytes, _ := json.Marshal(nfsAutoSelectMetadata{
 					DiscoveredNodeIP: discoveredIP,
-					NasIP:            "10.247.27.113",
+					NasIP:            "192.0.2.113",
 					ExportID:         "some-export-id",
 					HostsListType:    "RWRootHosts",
 				})
@@ -10572,11 +10572,11 @@ func TestNFSIPMatchesExportHost(t *testing.T) {
 		// Exact IP mismatch.
 		{"exact mismatch", "10.0.0.2", "10.0.0.1/255.255.255.255", false},
 		// NFS auto-select: discovered storage-NIC IP matches /32 entry.
-		{"auto-select discovered IP matches", "10.247.100.5", "10.247.100.5/255.255.255.255", true},
+		{"auto-select discovered IP matches", "192.0.2.105", "192.0.2.105/255.255.255.255", true},
 		// Exclusive-access CIDR (dotted-decimal mask): nodeIP inside range.
-		{"CIDR dotted-decimal contains nodeIP", "10.247.27.52", "10.247.0.0/255.255.0.0", true},
+		{"CIDR dotted-decimal contains nodeIP", "192.0.2.52", "192.0.2.0/255.255.255.0", true},
 		// Exclusive-access CIDR: nodeIP outside range.
-		{"CIDR dotted-decimal does not contain nodeIP", "10.248.0.1", "10.247.0.0/255.255.0.0", false},
+		{"CIDR dotted-decimal does not contain nodeIP", "198.51.100.1", "192.0.2.0/255.255.255.0", false},
 		// CIDR prefix-length notation: nodeIP inside range.
 		{"CIDR prefix notation contains nodeIP", "192.168.1.50", "192.168.1.0/24", true},
 		// CIDR prefix-length notation: nodeIP outside range.
@@ -10619,8 +10619,8 @@ func TestReadNFSAutoSelectDiscoveredIP(t *testing.T) {
 	t.Run("returns discovered IP when metadata file is valid", func(t *testing.T) {
 		fsMock := new(mocks.FsInterface)
 		meta := nfsAutoSelectMetadata{
-			DiscoveredNodeIP: "10.247.100.5",
-			NasIP:            "10.247.27.113",
+			DiscoveredNodeIP: "192.0.2.105",
+			NasIP:            "192.0.2.113",
 			ExportID:         "export-123",
 			HostsListType:    "RWRootHosts",
 		}
@@ -10628,7 +10628,7 @@ func TestReadNFSAutoSelectDiscoveredIP(t *testing.T) {
 		fsMock.On("ReadFile", "/staging.nfs-autoselect.json").Return(data, nil)
 
 		got := readNFSAutoSelectDiscoveredIP("/staging", fsMock)
-		assert.Equal(t, "10.247.100.5", got)
+		assert.Equal(t, "192.0.2.105", got)
 	})
 
 	t.Run("returns empty string when metadata file is absent", func(t *testing.T) {
