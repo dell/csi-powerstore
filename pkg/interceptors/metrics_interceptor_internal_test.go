@@ -134,7 +134,7 @@ func TestExtractProtocolForMetrics(t *testing.T) {
 					VolumeId:      "vol-1/global-1/scsi",
 					VolumeContext: map[string]string{"Protocol": "scsi"},
 					AccessibleTopology: []*csi.Topology{
-						{Segments: map[string]string{"csi-powerstore.dellemc.com/10.247.27.44-iscsi": "true"}},
+						{Segments: map[string]string{"csi-powerstore.dellemc.com/192.0.2.44-iscsi": "true"}},
 					},
 				},
 			},
@@ -146,7 +146,7 @@ func TestExtractProtocolForMetrics(t *testing.T) {
 			req: &csi.CreateVolumeRequest{
 				AccessibilityRequirements: &csi.TopologyRequirement{
 					Preferred: []*csi.Topology{
-						{Segments: map[string]string{"csi-powerstore.dellemc.com/10.247.27.44-nvmetcp": "true"}},
+						{Segments: map[string]string{"csi-powerstore.dellemc.com/192.0.2.44-nvmetcp": "true"}},
 					},
 				},
 			},

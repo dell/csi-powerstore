@@ -1435,12 +1435,12 @@ func TestNFSAutoSelectCleanup_HappyPath(t *testing.T) {
 	metadataPath := stagingPath + ".nfs-autoselect.json"
 
 	// Metadata file exists with valid content
-	metadata := `{"nasIP":"10.20.30.40","exportID":"export-1","discoveredNodeIP":"10.247.97.234","nasName":"my-nas-name","hostsListType":"RWRootHosts"}`
+	metadata := `{"nasIP":"10.20.30.40","exportID":"export-1","discoveredNodeIP":"192.0.2.234","nasName":"my-nas-name","hostsListType":"RWRootHosts"}`
 	testFsMock.On("ReadFile", metadataPath).Return([]byte(metadata), nil)
 
 	// ModifyNFSExport to remove the discovered IP
 	testClient.On("ModifyNFSExport", mock.Anything, mock.MatchedBy(func(req *gopowerstore.NFSExportModify) bool {
-		return len(req.RemoveRWRootHosts) == 1 && req.RemoveRWRootHosts[0] == "10.247.97.234/255.255.255.255"
+		return len(req.RemoveRWRootHosts) == 1 && req.RemoveRWRootHosts[0] == "192.0.2.234/255.255.255.255"
 	}), "export-1").Return(gopowerstore.CreateResponse{}, nil)
 
 	// Remove metadata file
@@ -1491,12 +1491,12 @@ func TestNFSAutoSelectCleanup_RWHostsListType(t *testing.T) {
 	metadataPath := stagingPath + ".nfs-autoselect.json"
 
 	// Metadata with RWHosts (root squashing was enabled)
-	metadata := `{"nasIP":"10.20.30.40","exportID":"export-1","discoveredNodeIP":"10.247.97.234","nasName":"my-nas-name","hostsListType":"RWHosts"}`
+	metadata := `{"nasIP":"10.20.30.40","exportID":"export-1","discoveredNodeIP":"192.0.2.234","nasName":"my-nas-name","hostsListType":"RWHosts"}`
 	testFsMock.On("ReadFile", metadataPath).Return([]byte(metadata), nil)
 
 	// Verify ModifyNFSExport uses RemoveRWHosts (not RemoveRWRootHosts)
 	testClient.On("ModifyNFSExport", mock.Anything, mock.MatchedBy(func(req *gopowerstore.NFSExportModify) bool {
-		return len(req.RemoveRWHosts) == 1 && req.RemoveRWHosts[0] == "10.247.97.234/255.255.255.255"
+		return len(req.RemoveRWHosts) == 1 && req.RemoveRWHosts[0] == "192.0.2.234/255.255.255.255"
 	}), "export-1").Return(gopowerstore.CreateResponse{}, nil)
 
 	testFsMock.On("Remove", metadataPath).Return(nil)
@@ -1520,7 +1520,7 @@ func TestNFSAutoSelectCleanup_ExportModifyFails(t *testing.T) {
 	stagingPath := filepath.Join(nodeStagePrivateDir, validBaseVolumeID)
 	metadataPath := stagingPath + ".nfs-autoselect.json"
 
-	metadata := `{"nasIP":"10.20.30.40","exportID":"export-1","discoveredNodeIP":"10.247.97.234","nasName":"my-nas-name","hostsListType":"RWRootHosts"}`
+	metadata := `{"nasIP":"10.20.30.40","exportID":"export-1","discoveredNodeIP":"192.0.2.234","nasName":"my-nas-name","hostsListType":"RWRootHosts"}`
 	testFsMock.On("ReadFile", metadataPath).Return([]byte(metadata), nil)
 
 	// ModifyNFSExport fails with a non-NotFound error
@@ -1549,7 +1549,7 @@ func TestNFSAutoSelectCleanup_ExportNotFound(t *testing.T) {
 	stagingPath := filepath.Join(nodeStagePrivateDir, validBaseVolumeID)
 	metadataPath := stagingPath + ".nfs-autoselect.json"
 
-	metadata := `{"nasIP":"10.20.30.40","exportID":"export-1","discoveredNodeIP":"10.247.97.234","nasName":"my-nas-name","hostsListType":"RWRootHosts"}`
+	metadata := `{"nasIP":"10.20.30.40","exportID":"export-1","discoveredNodeIP":"192.0.2.234","nasName":"my-nas-name","hostsListType":"RWRootHosts"}`
 	testFsMock.On("ReadFile", metadataPath).Return([]byte(metadata), nil)
 
 	// Export was already deleted — NotFound error

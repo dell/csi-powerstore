@@ -1582,7 +1582,7 @@ func (s *Service) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublis
 
 // nfsIPMatchesExportHost returns true when ip is covered by the NFS export host entry.
 // host may be a bare IP, an IP with prefix-length ("10.0.0.1/32"), an IP with a
-// dotted-decimal subnet mask ("10.247.0.0/255.255.0.0") as returned by PowerStore,
+// dotted-decimal subnet mask ("192.0.2.0/255.255.255.0") as returned by PowerStore,
 // or a bracketed IPv6 literal with a prefix-length ("[2001:db8::1]/128").
 func nfsIPMatchesExportHost(ip, host string) bool {
 	// Validate the candidate IP first; an empty or malformed IP never matches.
@@ -1603,11 +1603,11 @@ func nfsIPMatchesExportHost(ip, host string) bool {
 	if len(parts) != 2 {
 		return false
 	}
-	// Try CIDR prefix notation (e.g. "10.247.0.0/16" or "[2001:db8::]/64").
+	// Try CIDR prefix notation (e.g. "192.0.2.0/24" or "[2001:db8::]/64").
 	if _, ipNet, err := net.ParseCIDR(hostIP + "/" + parts[1]); err == nil {
 		return ipNet.Contains(nodeAddr)
 	}
-	// Fall back to dotted-decimal mask (PowerStore format: "10.247.0.0/255.255.0.0").
+	// Fall back to dotted-decimal mask (PowerStore format: "192.0.2.0/255.255.255.0").
 	networkIP := net.ParseIP(hostIP).To4()
 	maskIP := net.ParseIP(parts[1]).To4()
 	if networkIP == nil || maskIP == nil {
