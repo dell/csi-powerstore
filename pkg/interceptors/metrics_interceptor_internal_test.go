@@ -26,13 +26,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akutz/gosync"
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/dell/csi-metadata-retriever/retriever"
 	"github.com/dell/csi-powerstore/v2/pkg/array"
 	controller "github.com/dell/csi-powerstore/v2/pkg/controller"
 	"github.com/dell/gopowerstore"
 	"github.com/dell/gopowerstore/api"
-	"github.com/akutz/gosync"
-	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -134,7 +134,7 @@ func TestExtractProtocolForMetrics(t *testing.T) {
 					VolumeId:      "vol-1/global-1/scsi",
 					VolumeContext: map[string]string{"Protocol": "scsi"},
 					AccessibleTopology: []*csi.Topology{
-						{Segments: map[string]string{"csi-powerstore.dellemc.com/10.247.27.44-iscsi": "true"}},
+						{Segments: map[string]string{"csi-powerstore.dellemc.com/192.0.2.44-iscsi": "true"}},
 					},
 				},
 			},
@@ -146,7 +146,7 @@ func TestExtractProtocolForMetrics(t *testing.T) {
 			req: &csi.CreateVolumeRequest{
 				AccessibilityRequirements: &csi.TopologyRequirement{
 					Preferred: []*csi.Topology{
-						{Segments: map[string]string{"csi-powerstore.dellemc.com/10.247.27.44-nvmetcp": "true"}},
+						{Segments: map[string]string{"csi-powerstore.dellemc.com/192.0.2.44-nvmetcp": "true"}},
 					},
 				},
 			},
