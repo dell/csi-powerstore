@@ -66,15 +66,15 @@ func TestIsGenericBlock(t *testing.T) {
 
 func TestFromTopologyKey(t *testing.T) {
 	tests := map[string]string{
-		"csi-powerstore.dellemc.com/10.247.27.44-iscsi":    ISCSI,
-		"csi-powerstore.dellemc.com/10.247.27.44-fc":       FC,
-		"csi-powerstore.dellemc.com/10.247.27.44-nvmetcp":  NVMeTCP,
-		"csi-powerstore.dellemc.com/10.247.27.44-nvme-tcp": NVMeTCP,
-		"csi-powerstore.dellemc.com/10.247.27.44-nvmefc":   NVMeFC,
-		"csi-powerstore.dellemc.com/10.247.27.44-nvme-fc":  NVMeFC,
-		"csi-powerstore.dellemc.com/10.247.27.44-nfs":      NFS,
-		"csi-powerstore.dellemc.com/10.247.27.44":          Unknown,
-		"": Unknown,
+		"csi-powerstore.dellemc.com/192.0.2.44-iscsi":    ISCSI,
+		"csi-powerstore.dellemc.com/192.0.2.44-fc":       FC,
+		"csi-powerstore.dellemc.com/192.0.2.44-nvmetcp":  NVMeTCP,
+		"csi-powerstore.dellemc.com/192.0.2.44-nvme-tcp": NVMeTCP,
+		"csi-powerstore.dellemc.com/192.0.2.44-nvmefc":   NVMeFC,
+		"csi-powerstore.dellemc.com/192.0.2.44-nvme-fc":  NVMeFC,
+		"csi-powerstore.dellemc.com/192.0.2.44-nfs":      NFS,
+		"csi-powerstore.dellemc.com/192.0.2.44":          Unknown,
+		"":                                               Unknown,
 	}
 
 	for key, want := range tests {
@@ -89,7 +89,7 @@ func TestFromCSITopologies(t *testing.T) {
 	require.Equal(t, Unknown, FromCSITopologies([]*csi.Topology{nil}))
 	require.Equal(t, NVMeTCP, FromCSITopologies([]*csi.Topology{
 		{Segments: map[string]string{"ignored": "true"}},
-		{Segments: map[string]string{"csi-powerstore.dellemc.com/10.247.27.44-nvme-tcp": "true"}},
+		{Segments: map[string]string{"csi-powerstore.dellemc.com/192.0.2.44-nvme-tcp": "true"}},
 	}))
 }
 
@@ -97,10 +97,10 @@ func TestFromCSIRequirements(t *testing.T) {
 	require.Equal(t, Unknown, FromCSIRequirements(nil))
 	require.Equal(t, FC, FromCSIRequirements(&csi.TopologyRequirement{
 		Preferred: []*csi.Topology{
-			{Segments: map[string]string{"csi-powerstore.dellemc.com/10.247.27.44-fc": "true"}},
+			{Segments: map[string]string{"csi-powerstore.dellemc.com/192.0.2.44-fc": "true"}},
 		},
 		Requisite: []*csi.Topology{
-			{Segments: map[string]string{"csi-powerstore.dellemc.com/10.247.27.44-iscsi": "true"}},
+			{Segments: map[string]string{"csi-powerstore.dellemc.com/192.0.2.44-iscsi": "true"}},
 		},
 	}))
 	require.Equal(t, ISCSI, FromCSIRequirements(&csi.TopologyRequirement{
@@ -108,7 +108,7 @@ func TestFromCSIRequirements(t *testing.T) {
 			{Segments: map[string]string{"ignored": "true"}},
 		},
 		Requisite: []*csi.Topology{
-			{Segments: map[string]string{"csi-powerstore.dellemc.com/10.247.27.44-iscsi": "true"}},
+			{Segments: map[string]string{"csi-powerstore.dellemc.com/192.0.2.44-iscsi": "true"}},
 		},
 	}))
 }
@@ -122,7 +122,7 @@ func TestFromNodeAffinity(t *testing.T) {
 				{
 					MatchExpressions: []corev1.NodeSelectorRequirement{
 						{Key: "ignored"},
-						{Key: "csi-powerstore.dellemc.com/10.247.27.44-nvme-fc"},
+						{Key: "csi-powerstore.dellemc.com/192.0.2.44-nvme-fc"},
 					},
 				},
 			},
