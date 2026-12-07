@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/dell/csi-metadata-retriever/retriever"
 	"github.com/dell/csi-powerstore/v2/mocks"
 	"github.com/dell/csi-powerstore/v2/pkg/array"
@@ -46,7 +47,6 @@ import (
 	"github.com/dell/gopowerstore"
 	"github.com/dell/gopowerstore/api"
 	gopowerstoremock "github.com/dell/gopowerstore/mocks"
-	"github.com/container-storage-interface/spec/lib/go/csi"
 	ginkgo "github.com/onsi/ginkgo"
 	"github.com/onsi/ginkgo/reporters"
 	gomega "github.com/onsi/gomega"
@@ -2791,13 +2791,13 @@ var _ = ginkgo.Describe("CSINodeService", func() {
 
 				// Metadata file exists from staging while auto-select was enabled
 				metadataPath := stagingPath + ".nfs-autoselect.json"
-				metadataJSON := `{"nasIP":"10.20.30.40","exportID":"export-1","discoveredNodeIP":"10.247.97.234","nasName":"my-nas-name","hostsListType":"RWRootHosts"}`
+				metadataJSON := `{"nasIP":"10.20.30.40","exportID":"export-1","discoveredNodeIP":"192.0.2.234","nasName":"my-nas-name","hostsListType":"RWRootHosts"}`
 				fsMock.On("ReadFile", metadataPath).Return([]byte(metadataJSON), nil)
 				fsMock.On("Remove", metadataPath).Return(nil)
 
 				// ModifyNFSExport on clientMock to remove the host entry
 				clientMock.On("ModifyNFSExport", mock.Anything, mock.MatchedBy(func(req *gopowerstore.NFSExportModify) bool {
-					return len(req.RemoveRWRootHosts) == 1 && req.RemoveRWRootHosts[0] == "10.247.97.234/255.255.255.255"
+					return len(req.RemoveRWRootHosts) == 1 && req.RemoveRWRootHosts[0] == "192.0.2.234/255.255.255.255"
 				}), "export-1").Return(gopowerstore.CreateResponse{}, nil)
 
 				// Explicitly disable nfsAutoSelect on node service (simulating restart with flag disabled)
