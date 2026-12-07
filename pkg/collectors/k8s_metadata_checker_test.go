@@ -370,7 +370,7 @@ func TestK8sMetadataChecker_GetProtocol_GenericSCSIUsesNodeAffinity(t *testing.T
 						{
 							MatchExpressions: []corev1.NodeSelectorRequirement{
 								{
-									Key:      "csi-powerstore.dellemc.com/10.247.27.44-fc",
+									Key:      "csi-powerstore.dellemc.com/192.0.2.44-fc",
 									Operator: corev1.NodeSelectorOpIn,
 									Values:   []string{"true"},
 								},
@@ -413,7 +413,7 @@ func TestExtractProtocolFromNodeAffinity(t *testing.T) {
 						{
 							MatchExpressions: []corev1.NodeSelectorRequirement{
 								{
-									Key:      "csi-powerstore.dellemc.com/10.247.27.44-iscsi",
+									Key:      "csi-powerstore.dellemc.com/192.0.2.44-iscsi",
 									Operator: corev1.NodeSelectorOpIn,
 									Values:   []string{"true"},
 								},
@@ -432,7 +432,7 @@ func TestExtractProtocolFromNodeAffinity(t *testing.T) {
 						{
 							MatchExpressions: []corev1.NodeSelectorRequirement{
 								{
-									Key:      "csi-powerstore.dellemc.com/10.247.27.44-fc",
+									Key:      "csi-powerstore.dellemc.com/192.0.2.44-fc",
 									Operator: corev1.NodeSelectorOpIn,
 									Values:   []string{"true"},
 								},
@@ -451,7 +451,7 @@ func TestExtractProtocolFromNodeAffinity(t *testing.T) {
 						{
 							MatchExpressions: []corev1.NodeSelectorRequirement{
 								{
-									Key:      "csi-powerstore.dellemc.com/10.247.27.44-nvme-tcp",
+									Key:      "csi-powerstore.dellemc.com/192.0.2.44-nvme-tcp",
 									Operator: corev1.NodeSelectorOpIn,
 									Values:   []string{"true"},
 								},
@@ -470,7 +470,7 @@ func TestExtractProtocolFromNodeAffinity(t *testing.T) {
 						{
 							MatchExpressions: []corev1.NodeSelectorRequirement{
 								{
-									Key:      "csi-powerstore.dellemc.com/10.247.27.44-nfs",
+									Key:      "csi-powerstore.dellemc.com/192.0.2.44-nfs",
 									Operator: corev1.NodeSelectorOpIn,
 									Values:   []string{"true"},
 								},
@@ -519,7 +519,7 @@ func TestResolvePVProtocol(t *testing.T) {
 				{
 					MatchExpressions: []corev1.NodeSelectorRequirement{
 						{
-							Key:      "csi-powerstore.dellemc.com/10.247.27.44-nvme-fc",
+							Key:      "csi-powerstore.dellemc.com/192.0.2.44-nvme-fc",
 							Operator: corev1.NodeSelectorOpIn,
 							Values:   []string{"true"},
 						},
